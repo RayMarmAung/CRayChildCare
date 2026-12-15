@@ -86,6 +86,7 @@ import com.cray.childcare.shared.data.FamilyRepository
 import com.cray.childcare.shared.model.ActivityEventType
 import com.cray.childcare.shared.model.ActivityLog
 import com.cray.childcare.shared.model.FamilySettings
+import com.cray.childcare.shared.model.ManagedDevice
 import com.cray.childcare.shared.ui.CRayTheme
 import kotlinx.coroutines.launch
 
@@ -116,10 +117,12 @@ private fun ChildDaemonSetupRoot() {
 
     val children by repository.children.collectAsState()
     val settings by repository.settings.collectAsState()
+    val lanConnected by repository.lanConnected.collectAsState()
     val monitorStatus by ScreenTimeMonitorService.status.collectAsState()
 
     var familyCodeInput by remember { mutableStateOf(repository.getSavedFamilyCode()) }
     var deviceNameInput by remember { mutableStateOf(repository.getSavedDeviceName()) }
+    var adminIpInput by remember { mutableStateOf(repository.getSavedAdminHostIp()) }
     var faceRecogRequired by remember { mutableStateOf(repository.getLocalFaceRecognitionRequired()) }
     var isPaired by remember { mutableStateOf(repository.getSavedFamilyCode().isNotBlank()) }
     var showStopPinDialog by remember { mutableStateOf(false) }
@@ -139,6 +142,21 @@ private fun ChildDaemonSetupRoot() {
         val code = repository.getSavedFamilyCode()
         if (isPaired && code.isNotBlank()) {
             repository.startListening(code)
+        }
+    }
+
+    LaunchedEffect(lanConnected, isPaired) {
+        if (lanConnected && isPaired) {
+            val dev = ManagedDevice(
+                deviceId = repository.getOrCreateDeviceId(),
+                deviceName = repository.getSavedDeviceName(),
+                manufacturer = Build.MANUFACTURER,
+                model = Build.MODEL,
+                lastSeenTimestamp = System.currentTimeMillis(),
+                faceRecognitionRequired = faceRecogRequired,
+                cameraMonitoringActive = faceRecogRequired
+            )
+            repository.updateDeviceStatus(dev)
         }
     }
 
@@ -190,9 +208,10 @@ private fun ChildDaemonSetupRoot() {
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // Mode info card
+            val isConnected = repository.isCloudAvailable || lanConnected
             Card(
                 colors = CardDefaults.cardColors(
-                    containerColor = if (repository.isCloudAvailable) Color(0xFFE8F5E9) else Color(0xFFFFF8E1)
+                    containerColor = if (isConnected) Color(0xFFE8F5E9) else Color(0xFFFFF8E1)
                 )
             ) {
                 Row(
@@ -202,16 +221,21 @@ private fun ChildDaemonSetupRoot() {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        if (repository.isCloudAvailable) Icons.Default.CheckCircle else Icons.Default.Warning,
+                        if (isConnected) Icons.Default.CheckCircle else Icons.Default.Warning,
                         contentDescription = null,
-                        tint = if (repository.isCloudAvailable) Color(0xFF2E7D32) else Color(0xFFF57F17)
+                        tint = if (isConnected) Color(0xFF2E7D32) else Color(0xFFF57F17)
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = if (repository.isCloudAvailable) {
-                            "Cloud Sync Active • ${children.size} child profile(s) synced from CRayAdmin."
-                        } else {
-                            "Local Mode • Add google-services.json to sync child faces & controls from CRayAdmin."
+                        text = when {
+                            repository.isCloudAvailable ->
+                                "Cloud Sync Active • ${children.size} child profile(s) synced from CRayAdmin."
+                            lanConnected ->
+                                "Connected to CRayAdmin on Wi-Fi (${repository.getDiscoveredAdminIp()}) • ${children.size} child profile(s) synced!"
+                            isPaired ->
+                                "Searching for CRayAdmin on same Wi-Fi... Keep CRayAdmin open or enter Admin Wi-Fi IP below."
+                            else ->
+                                "Enter the Family Code from CRayAdmin on the same Wi-Fi to auto-connect."
                         },
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -245,6 +269,16 @@ private fun ChildDaemonSetupRoot() {
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (!repository.isCloudAvailable) {
+                        OutlinedTextField(
+                            value = adminIpInput,
+                            onValueChange = { adminIpInput = it.trim() },
+                            label = { Text("Admin Wi-Fi IP (Optional — auto-detected)") },
+                            placeholder = { Text("e.g. 192.168.1.10 (leave blank for auto)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -279,22 +313,31 @@ private fun ChildDaemonSetupRoot() {
                             }
                             repository.saveFamilyCode(code)
                             repository.saveDeviceName(deviceNameInput.ifBlank { "Child Device" })
+                            repository.saveAdminHostIp(adminIpInput)
                             isPaired = true
                             scope.launch {
                                 repository.startListening(code)
-                                if (!repository.isCloudAvailable) {
-                                    repository.saveSettings(FamilySettings(familyCode = code))
-                                }
+                                // Immediately register this device with CRayAdmin so it shows up in Devices right away!
+                                val dev = ManagedDevice(
+                                    deviceId = repository.getOrCreateDeviceId(),
+                                    deviceName = repository.getSavedDeviceName(),
+                                    manufacturer = Build.MANUFACTURER,
+                                    model = Build.MODEL,
+                                    lastSeenTimestamp = System.currentTimeMillis(),
+                                    faceRecognitionRequired = faceRecogRequired,
+                                    cameraMonitoringActive = faceRecogRequired
+                                )
+                                repository.updateDeviceStatus(dev)
                                 repository.logActivity(
                                     ActivityLog(
-                                        deviceId = repository.getOrCreateDeviceId(),
-                                        deviceName = repository.getSavedDeviceName(),
+                                        deviceId = dev.deviceId,
+                                        deviceName = dev.deviceName,
                                         eventType = ActivityEventType.DEVICE_PAIRED,
-                                        message = "${repository.getSavedDeviceName()} paired to family $code"
+                                        message = "${dev.deviceName} paired to family $code"
                                     )
                                 )
                             }
-                            Toast.makeText(context, "Linked to Family $code", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Linking to Family $code on Wi-Fi...", Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {

@@ -18,18 +18,23 @@ import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.util.UUID
 
 /**
  * Real-time sync repository backed by Firebase Firestore when google-services.json is present,
- * with automatic offline/local SharedPreferences fallback so both apps work immediately out of the box.
+ * with automatic Home Wi-Fi LAN Sync (Admin Host <-> Child Client) when running without Firebase!
  */
-class FamilyRepository(private val context: Context) {
+class FamilyRepository(
+    private val context: Context,
+    private val isAdminHost: Boolean = false
+) {
 
     companion object {
         private const val TAG = "FamilyRepository"
@@ -38,6 +43,7 @@ class FamilyRepository(private val context: Context) {
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_FACE_RECOG_REQUIRED = "face_recog_required"
+        private const val KEY_ADMIN_HOST_IP = "admin_host_ip"
         private const val KEY_LOCAL_CHILDREN = "local_children_json"
         private const val KEY_LOCAL_DEVICES = "local_devices_json"
         private const val KEY_LOCAL_LOGS = "local_logs_json"
@@ -46,6 +52,10 @@ class FamilyRepository(private val context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val gson = Gson()
+    private val lanSync = LanSyncEngine(context, isAdminHost)
+
+    private val _lanConnected = MutableStateFlow(false)
+    val lanConnected: StateFlow<Boolean> = _lanConnected.asStateFlow()
 
     val isCloudAvailable: Boolean = try {
         FirebaseApp.getApps(context).isNotEmpty()
@@ -111,6 +121,16 @@ class FamilyRepository(private val context: Context) {
         prefs.edit().putBoolean(KEY_FACE_RECOG_REQUIRED, required).apply()
     }
 
+    fun getSavedAdminHostIp(): String = prefs.getString(KEY_ADMIN_HOST_IP, "") ?: ""
+
+    fun saveAdminHostIp(ip: String) {
+        prefs.edit().putString(KEY_ADMIN_HOST_IP, ip.trim()).apply()
+    }
+
+    fun getLocalWifiIp(): String = lanSync.getLocalWifiIpAddress()
+
+    fun getDiscoveredAdminIp(): String = lanSync.discoveredAdminHost ?: getSavedAdminHostIp()
+
     fun generateFamilyCode(): String {
         val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         return (1..6).map { chars.random() }.joinToString("")
@@ -125,6 +145,46 @@ class FamilyRepository(private val context: Context) {
         val db = firestore
         if (db == null) {
             loadLocalState(code)
+            if (isAdminHost) {
+                lanSync.startAdminHost(
+                    familyCodeProvider = { getSavedFamilyCode() },
+                    snapshotProvider = {
+                        LanSyncSnapshot(
+                            settings = _settings.value.copy(familyCode = getSavedFamilyCode()),
+                            children = _children.value,
+                            devices = _devices.value,
+                            logs = _logs.value
+                        )
+                    },
+                    onDeviceHeartbeat = { incoming ->
+                        mergeIncomingDeviceOnAdmin(incoming)
+                    },
+                    onTimeIncrement = { req ->
+                        applyLocalTimeIncrement(req.childId, req.deltaSeconds, req.foregroundPackage)
+                    },
+                    onActivityLog = { log ->
+                        _logs.value = (listOf(log) + _logs.value).distinctBy { it.id }.take(80)
+                        saveLocalLogs()
+                    }
+                )
+                _lanConnected.value = true
+            } else {
+                lanSync.startChildClient(
+                    familyCodeProvider = { getSavedFamilyCode() },
+                    manualHostIpProvider = { getSavedAdminHostIp() },
+                    onSnapshotReceived = { snap ->
+                        _lanConnected.value = true
+                        _settings.value = snap.settings
+                        _children.value = snap.children.sortedBy { it.name.lowercase() }
+                        _devices.value = snap.devices.sortedByDescending { it.lastSeenTimestamp }
+                        _logs.value = snap.logs
+                        prefs.edit().putString(KEY_LOCAL_SETTINGS, gson.toJson(snap.settings)).apply()
+                        saveLocalChildren()
+                        saveLocalDevices()
+                        saveLocalLogs()
+                    }
+                )
+            }
             return
         }
 
@@ -299,6 +359,8 @@ class FamilyRepository(private val context: Context) {
         devicesListener?.remove()
         logsListener?.remove()
         settingsListener?.remove()
+        lanSync.stop()
+        _lanConnected.value = false
     }
 
     suspend fun saveSettings(settings: FamilySettings) {
@@ -406,30 +468,15 @@ class FamilyRepository(private val context: Context) {
 
         val db = firestore
         if (db == null) {
-            if (current != null) {
-                val baseBonus = if (current.lastUpdatedDate == today) current.bonusMinutesToday else 0
-                val basePerApp = current.effectivePerAppUsedSecondsToday().toMutableMap()
-                val baseTopApps = current.effectiveTopAppsSecondsToday().toMutableMap()
-                if (foregroundPackage.isNotBlank()) {
-                    baseTopApps[foregroundPackage] = (baseTopApps[foregroundPackage] ?: 0L) + deltaSeconds
-                    if (current.perAppLimitsMinutes.containsKey(foregroundPackage)) {
-                        basePerApp[foregroundPackage] = (basePerApp[foregroundPackage] ?: 0L) + deltaSeconds
-                    }
+            applyLocalTimeIncrement(childId, deltaSeconds, foregroundPackage)
+            if (!isAdminHost) {
+                withContext(Dispatchers.IO) {
+                    lanSync.pushTimeIncrement(
+                        code,
+                        getSavedAdminHostIp(),
+                        LanTimeIncrementRequest(childId, deltaSeconds, foregroundPackage)
+                    )
                 }
-                val history = current.dailyHistoryMinutes.toMutableMap()
-                history[today] = newUsedMinutes
-                // Keep last 14 days
-                val trimmedHistory = history.entries.sortedByDescending { it.key }.take(14).associate { it.key to it.value }
-
-                val updated = current.copy(
-                    usedSecondsToday = newUsedSeconds,
-                    bonusMinutesToday = baseBonus,
-                    perAppUsedSecondsToday = basePerApp,
-                    topAppsSecondsToday = baseTopApps,
-                    dailyHistoryMinutes = trimmedHistory,
-                    lastUpdatedDate = today
-                )
-                saveChild(updated)
             }
             return
         }
@@ -522,6 +569,12 @@ class FamilyRepository(private val context: Context) {
             val updated = _devices.value.filterNot { it.deviceId == device.deviceId } + device
             _devices.value = updated.sortedByDescending { it.lastSeenTimestamp }
             saveLocalDevices()
+            if (!isAdminHost) {
+                withContext(Dispatchers.IO) {
+                    val ok = lanSync.pushDeviceHeartbeat(code, getSavedAdminHostIp(), device)
+                    if (ok) _lanConnected.value = true
+                }
+            }
             return
         }
 
@@ -570,6 +623,11 @@ class FamilyRepository(private val context: Context) {
         if (db == null) {
             _logs.value = (listOf(log) + _logs.value).take(80)
             saveLocalLogs()
+            if (!isAdminHost) {
+                withContext(Dispatchers.IO) {
+                    lanSync.pushActivityLog(code, getSavedAdminHostIp(), log)
+                }
+            }
             return
         }
 
@@ -585,6 +643,56 @@ class FamilyRepository(private val context: Context) {
         db.collection("families").document(code)
             .collection("logs").document(log.id)
             .set(data).await()
+    }
+
+    private fun mergeIncomingDeviceOnAdmin(incoming: ManagedDevice) {
+        val existing = _devices.value.find { it.deviceId == incoming.deviceId }
+        val merged = if (existing != null) {
+            incoming.copy(
+                remoteForceLock = existing.remoteForceLock,
+                iconHidden = existing.iconHidden,
+                faceRecognitionRequired = existing.faceRecognitionRequired,
+                assignedChildId = existing.assignedChildId,
+                assignedChildName = existing.assignedChildName
+            )
+        } else {
+            incoming
+        }
+        val updated = _devices.value.filterNot { it.deviceId == merged.deviceId } + merged
+        _devices.value = updated.sortedByDescending { it.lastSeenTimestamp }
+        saveLocalDevices()
+    }
+
+    private fun applyLocalTimeIncrement(childId: String, deltaSeconds: Long, foregroundPackage: String) {
+        val today = LocalDate.now().toString()
+        val current = _children.value.find { it.id == childId } ?: return
+        val baseUsed = if (current.lastUpdatedDate == today) current.usedSecondsToday else 0L
+        val newUsedSeconds = baseUsed + deltaSeconds
+        val newUsedMinutes = (newUsedSeconds / 60L).toInt()
+        val baseBonus = if (current.lastUpdatedDate == today) current.bonusMinutesToday else 0
+        val basePerApp = current.effectivePerAppUsedSecondsToday().toMutableMap()
+        val baseTopApps = current.effectiveTopAppsSecondsToday().toMutableMap()
+        if (foregroundPackage.isNotBlank()) {
+            baseTopApps[foregroundPackage] = (baseTopApps[foregroundPackage] ?: 0L) + deltaSeconds
+            if (current.perAppLimitsMinutes.containsKey(foregroundPackage)) {
+                basePerApp[foregroundPackage] = (basePerApp[foregroundPackage] ?: 0L) + deltaSeconds
+            }
+        }
+        val history = current.dailyHistoryMinutes.toMutableMap()
+        history[today] = newUsedMinutes
+        val trimmedHistory = history.entries.sortedByDescending { it.key }.take(14).associate { it.key to it.value }
+
+        val updated = current.copy(
+            usedSecondsToday = newUsedSeconds,
+            bonusMinutesToday = baseBonus,
+            perAppUsedSecondsToday = basePerApp,
+            topAppsSecondsToday = baseTopApps,
+            dailyHistoryMinutes = trimmedHistory,
+            lastUpdatedDate = today
+        )
+        val list = _children.value.filterNot { it.id == updated.id } + updated
+        _children.value = list.sortedBy { it.name.lowercase() }
+        saveLocalChildren()
     }
 
     private fun loadLocalState(code: String) {

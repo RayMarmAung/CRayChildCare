@@ -130,7 +130,8 @@ private enum class AdminTab(val label: String) {
 private fun AdminAppRoot() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val repository = remember { FamilyRepository(context) }
+    val repository = remember { FamilyRepository(context, isAdminHost = true) }
+    val wifiIp = remember { repository.getLocalWifiIp() }
 
     val children by repository.children.collectAsState()
     val devices by repository.devices.collectAsState()
@@ -200,7 +201,11 @@ private fun AdminAppRoot() {
                         Column {
                             Text("CRayAdmin", color = Color.White, fontWeight = FontWeight.Bold)
                             Text(
-                                text = "Family: $familyCode • ${if (repository.isCloudAvailable) "Cloud" else "Local"}",
+                                text = if (repository.isCloudAvailable) {
+                                    "Family: $familyCode • Cloud Sync"
+                                } else {
+                                    "Family: $familyCode • Wi-Fi: ${wifiIp.ifBlank { "Ready" }}"
+                                },
                                 color = Color.White.copy(alpha = 0.85f),
                                 style = MaterialTheme.typography.labelSmall
                             )
@@ -386,6 +391,7 @@ private fun AdminAppRoot() {
                 AdminTab.SETTINGS -> SettingsTab(
                     settings = settings.copy(familyCode = familyCode),
                     isCloudAvailable = repository.isCloudAvailable,
+                    wifiIp = wifiIp,
                     onSaveSettings = { updated ->
                         scope.launch {
                             repository.saveSettings(updated)
@@ -1132,6 +1138,7 @@ private fun ActivityAndReportsTab(
 private fun SettingsTab(
     settings: FamilySettings,
     isCloudAvailable: Boolean,
+    wifiIp: String,
     onSaveSettings: (FamilySettings) -> Unit,
     onCopyCode: () -> Unit
 ) {
@@ -1170,7 +1177,7 @@ private fun SettingsTab(
                     text = if (isCloudAvailable) {
                         "Firebase Cloud Sync is active."
                     } else {
-                        "Running in Local Mode. Place your Firebase google-services.json into child-app/ and admin-app/ and rebuild to enable live internet sync."
+                        "Home Wi-Fi Auto-Sync is active! Keep CRayAdmin open on the same Wi-Fi as your child's devices (Admin IP: ${wifiIp.ifBlank { "Connect to Wi-Fi" }}). For sync outside home Wi-Fi, add Firebase google-services.json."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
