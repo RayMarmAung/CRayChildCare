@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CRayChild</string>
+    <string name="accessibility_service_label">CRayChild Screen Lock Guard</string>
+    <string name="accessibility_service_description">Prevents bypassing the screen-time lock screen and protects parental controls.</string>
+    <string name="device_admin_label">CRayChild Uninstall Protection</string>
+    <string name="device_admin_description">Prevents children from uninstalling CRayChild without parent permission.</string>
+</resources>

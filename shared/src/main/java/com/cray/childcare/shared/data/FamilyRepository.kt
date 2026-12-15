@@ -1,0 +1,632 @@
+package com.cray.childcare.shared.data
+
+import android.content.Context
+import android.util.Log
+import com.cray.childcare.shared.model.ActivityEventType
+import com.cray.childcare.shared.model.ActivityLog
+import com.cray.childcare.shared.model.ChildProfile
+import com.cray.childcare.shared.model.FamilySettings
+import com.cray.childcare.shared.model.InstalledAppInfo
+import com.cray.childcare.shared.model.LockWallpaper
+import com.cray.childcare.shared.model.ManagedDevice
+import com.cray.childcare.shared.model.MockingStyle
+import com.google.firebase.FirebaseApp
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.SetOptions
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.tasks.await
+import java.time.LocalDate
+import java.util.UUID
+
+/**
+ * Real-time sync repository backed by Firebase Firestore when google-services.json is present,
+ * with automatic offline/local SharedPreferences fallback so both apps work immediately out of the box.
+ */
+class FamilyRepository(private val context: Context) {
+
+    companion object {
+        private const val TAG = "FamilyRepository"
+        private const val PREFS_NAME = "cray_childcare_prefs"
+        private const val KEY_FAMILY_CODE = "family_code"
+        private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_DEVICE_NAME = "device_name"
+        private const val KEY_FACE_RECOG_REQUIRED = "face_recog_required"
+        private const val KEY_LOCAL_CHILDREN = "local_children_json"
+        private const val KEY_LOCAL_DEVICES = "local_devices_json"
+        private const val KEY_LOCAL_LOGS = "local_logs_json"
+        private const val KEY_LOCAL_SETTINGS = "local_settings_json"
+    }
+
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val gson = Gson()
+
+    val isCloudAvailable: Boolean = try {
+        FirebaseApp.getApps(context).isNotEmpty()
+    } catch (e: Exception) {
+        Log.w(TAG, "Firebase not configured yet, using local mode: ${e.message}")
+        false
+    }
+
+    private val firestore: FirebaseFirestore? = if (isCloudAvailable) {
+        try {
+            FirebaseFirestore.getInstance()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to get Firestore instance: ${e.message}")
+            null
+        }
+    } else null
+
+    private val _children = MutableStateFlow<List<ChildProfile>>(emptyList())
+    val children: StateFlow<List<ChildProfile>> = _children.asStateFlow()
+
+    private val _devices = MutableStateFlow<List<ManagedDevice>>(emptyList())
+    val devices: StateFlow<List<ManagedDevice>> = _devices.asStateFlow()
+
+    private val _logs = MutableStateFlow<List<ActivityLog>>(emptyList())
+    val logs: StateFlow<List<ActivityLog>> = _logs.asStateFlow()
+
+    private val _settings = MutableStateFlow(FamilySettings())
+    val settings: StateFlow<FamilySettings> = _settings.asStateFlow()
+
+    private var childrenListener: ListenerRegistration? = null
+    private var devicesListener: ListenerRegistration? = null
+    private var logsListener: ListenerRegistration? = null
+    private var settingsListener: ListenerRegistration? = null
+
+    fun getSavedFamilyCode(): String = prefs.getString(KEY_FAMILY_CODE, "") ?: ""
+
+    fun saveFamilyCode(code: String) {
+        prefs.edit().putString(KEY_FAMILY_CODE, code.trim().uppercase()).apply()
+    }
+
+    fun getOrCreateDeviceId(): String {
+        val existing = prefs.getString(KEY_DEVICE_ID, null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_DEVICE_ID, created).apply()
+        return created
+    }
+
+    fun getSavedDeviceName(): String {
+        return prefs.getString(KEY_DEVICE_NAME, null)
+            ?: "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
+    }
+
+    fun saveDeviceName(name: String) {
+        prefs.edit().putString(KEY_DEVICE_NAME, name.trim()).apply()
+    }
+
+    fun getLocalFaceRecognitionRequired(): Boolean {
+        return prefs.getBoolean(KEY_FACE_RECOG_REQUIRED, true)
+    }
+
+    fun saveLocalFaceRecognitionRequired(required: Boolean) {
+        prefs.edit().putBoolean(KEY_FACE_RECOG_REQUIRED, required).apply()
+    }
+
+    fun generateFamilyCode(): String {
+        val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        return (1..6).map { chars.random() }.joinToString("")
+    }
+
+    fun startListening(familyCode: String) {
+        val code = familyCode.trim().uppercase()
+        if (code.isBlank()) return
+        saveFamilyCode(code)
+        stopListening()
+
+        val db = firestore
+        if (db == null) {
+            loadLocalState(code)
+            return
+        }
+
+        val familyDoc = db.collection("families").document(code)
+
+        settingsListener = familyDoc.addSnapshotListener { snap, err ->
+            if (err != null) {
+                Log.e(TAG, "Settings listener error", err)
+                return@addSnapshotListener
+            }
+            if (snap != null && snap.exists()) {
+                _settings.value = FamilySettings(
+                    familyCode = code,
+                    parentPin = snap.getString("parentPin") ?: "1234",
+                    checkIntervalSeconds = (snap.getLong("checkIntervalSeconds") ?: 15L).toInt(),
+                    faceMatchThreshold = (snap.getDouble("faceMatchThreshold") ?: 0.72).toFloat()
+                )
+            } else {
+                _settings.value = FamilySettings(familyCode = code)
+            }
+        }
+
+        childrenListener = familyDoc.collection("children").addSnapshotListener { snap, err ->
+            if (err != null) {
+                Log.e(TAG, "Children listener error", err)
+                return@addSnapshotListener
+            }
+            val list = snap?.documents?.mapNotNull { doc ->
+                try {
+                    val rawEmbeddings = doc.get("faceEmbeddings") as? Map<*, *>
+                    val embeddings = rawEmbeddings?.values?.mapNotNull { arr ->
+                        (arr as? List<*>)?.mapNotNull { (it as? Number)?.toFloat() }
+                    } ?: emptyList()
+
+                    ChildProfile(
+                        id = doc.id,
+                        name = doc.getString("name") ?: "Child",
+                        avatarColorHex = doc.getLong("avatarColorHex") ?: 0xFF6C63FF,
+                        dailyLimitMinutes = (doc.getLong("dailyLimitMinutes") ?: 60L).toInt(),
+                        usedSecondsToday = doc.getLong("usedSecondsToday") ?: 0L,
+                        bonusMinutesToday = (doc.getLong("bonusMinutesToday") ?: 0L).toInt(),
+                        bedtimeEnabled = doc.getBoolean("bedtimeEnabled") ?: true,
+                        bedtimeStartHour = (doc.getLong("bedtimeStartHour") ?: 21L).toInt(),
+                        bedtimeStartMinute = (doc.getLong("bedtimeStartMinute") ?: 0L).toInt(),
+                        bedtimeEndHour = (doc.getLong("bedtimeEndHour") ?: 7L).toInt(),
+                        bedtimeEndMinute = (doc.getLong("bedtimeEndMinute") ?: 0L).toInt(),
+                        forceLocked = doc.getBoolean("forceLocked") ?: false,
+                        mockingMessage = doc.getString("mockingMessage") ?: "Haha! Time's up! Go play outside!",
+                        mockingStyle = runCatching {
+                            MockingStyle.valueOf(doc.getString("mockingStyle") ?: MockingStyle.TONGUE_OUT.name)
+                        }.getOrDefault(MockingStyle.TONGUE_OUT),
+                        lockWallpaper = runCatching {
+                            LockWallpaper.valueOf(doc.getString("lockWallpaper") ?: LockWallpaper.PINK_CHICKS.name)
+                        }.getOrDefault(LockWallpaper.PINK_CHICKS),
+                        soundEnabled = doc.getBoolean("soundEnabled") ?: true,
+                        warningMinutesBeforeLock = (doc.getLong("warningMinutesBeforeLock") ?: 15L).toInt(),
+                        cameraCoverLockEnabled = doc.getBoolean("cameraCoverLockEnabled") ?: true,
+                        faceEmbeddings = embeddings,
+                        blockedPackages = (doc.get("blockedPackages") as? List<*>)
+                            ?.mapNotNull { it as? String }
+                            ?: emptyList(),
+                        allowedPackages = (doc.get("allowedPackages") as? List<*>)
+                            ?.mapNotNull { it as? String }
+                            ?: emptyList(),
+                        perAppLimitsMinutes = (doc.get("perAppLimitsMinutes") as? Map<*, *>)
+                            ?.mapNotNull { (k, v) ->
+                                val key = k as? String ?: return@mapNotNull null
+                                val value = (v as? Number)?.toInt() ?: return@mapNotNull null
+                                key to value
+                            }?.toMap() ?: emptyMap(),
+                        perAppUsedSecondsToday = (doc.get("perAppUsedSecondsToday") as? Map<*, *>)
+                            ?.mapNotNull { (k, v) ->
+                                val key = k as? String ?: return@mapNotNull null
+                                val value = (v as? Number)?.toLong() ?: return@mapNotNull null
+                                key to value
+                            }?.toMap() ?: emptyMap(),
+                        topAppsSecondsToday = (doc.get("topAppsSecondsToday") as? Map<*, *>)
+                            ?.mapNotNull { (k, v) ->
+                                val key = k as? String ?: return@mapNotNull null
+                                val value = (v as? Number)?.toLong() ?: return@mapNotNull null
+                                key to value
+                            }?.toMap() ?: emptyMap(),
+                        dailyHistoryMinutes = (doc.get("dailyHistoryMinutes") as? Map<*, *>)
+                            ?.mapNotNull { (k, v) ->
+                                val key = k as? String ?: return@mapNotNull null
+                                val value = (v as? Number)?.toInt() ?: return@mapNotNull null
+                                key to value
+                            }?.toMap() ?: emptyMap(),
+                        lastUpdatedDate = doc.getString("lastUpdatedDate") ?: LocalDate.now().toString()
+                    )
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed parsing child ${doc.id}", e)
+                    null
+                }
+            } ?: emptyList()
+            _children.value = list.sortedBy { it.name.lowercase() }
+        }
+
+        devicesListener = familyDoc.collection("devices").addSnapshotListener { snap, err ->
+            if (err != null) {
+                Log.e(TAG, "Devices listener error", err)
+                return@addSnapshotListener
+            }
+            val list = snap?.documents?.mapNotNull { doc ->
+                try {
+                    ManagedDevice(
+                        deviceId = doc.id,
+                        deviceName = doc.getString("deviceName") ?: "Device",
+                        manufacturer = doc.getString("manufacturer") ?: "",
+                        model = doc.getString("model") ?: "",
+                        lastSeenTimestamp = doc.getLong("lastSeenTimestamp") ?: 0L,
+                        activeChildId = doc.getString("activeChildId"),
+                        activeChildName = doc.getString("activeChildName"),
+                        isLocked = doc.getBoolean("isLocked") ?: false,
+                        remoteForceLock = doc.getBoolean("remoteForceLock") ?: false,
+                        currentForegroundApp = doc.getString("currentForegroundApp") ?: "",
+                        batteryPercent = (doc.getLong("batteryPercent") ?: 100L).toInt(),
+                        cameraMonitoringActive = doc.getBoolean("cameraMonitoringActive") ?: false,
+                        faceRecognitionRequired = doc.getBoolean("faceRecognitionRequired") ?: true,
+                        assignedChildId = doc.getString("assignedChildId"),
+                        assignedChildName = doc.getString("assignedChildName"),
+                        iconHidden = doc.getBoolean("iconHidden") ?: false,
+                        installedApps = (doc.get("installedApps") as? List<*>)
+                            ?.mapNotNull { item ->
+                                val map = item as? Map<*, *> ?: return@mapNotNull null
+                                val pkg = map["packageName"] as? String ?: return@mapNotNull null
+                                val name = map["appName"] as? String ?: pkg
+                                InstalledAppInfo(packageName = pkg, appName = name)
+                            } ?: emptyList()
+                    )
+                } catch (e: Exception) {
+                    null
+                }
+            } ?: emptyList()
+            _devices.value = list.sortedByDescending { it.lastSeenTimestamp }
+        }
+
+        logsListener = familyDoc.collection("logs")
+            .orderBy("timestamp", Query.Direction.DESCENDING)
+            .limit(80)
+            .addSnapshotListener { snap, err ->
+                if (err != null) {
+                    Log.e(TAG, "Logs listener error", err)
+                    return@addSnapshotListener
+                }
+                val list = snap?.documents?.mapNotNull { doc ->
+                    try {
+                        ActivityLog(
+                            id = doc.id,
+                            childId = doc.getString("childId"),
+                            childName = doc.getString("childName"),
+                            deviceId = doc.getString("deviceId") ?: "",
+                            deviceName = doc.getString("deviceName") ?: "",
+                            eventType = runCatching {
+                                ActivityEventType.valueOf(
+                                    doc.getString("eventType") ?: ActivityEventType.FACE_DETECTED.name
+                                )
+                            }.getOrDefault(ActivityEventType.FACE_DETECTED),
+                            message = doc.getString("message") ?: "",
+                            timestamp = doc.getLong("timestamp") ?: 0L
+                        )
+                    } catch (e: Exception) {
+                        null
+                    }
+                } ?: emptyList()
+                _logs.value = list
+            }
+    }
+
+    fun stopListening() {
+        childrenListener?.remove()
+        devicesListener?.remove()
+        logsListener?.remove()
+        settingsListener?.remove()
+    }
+
+    suspend fun saveSettings(settings: FamilySettings) {
+        val code = settings.familyCode.trim().uppercase()
+        if (code.isBlank()) return
+        saveFamilyCode(code)
+        _settings.value = settings.copy(familyCode = code)
+
+        val db = firestore
+        if (db == null) {
+            prefs.edit().putString(KEY_LOCAL_SETTINGS, gson.toJson(_settings.value)).apply()
+            return
+        }
+
+        val data = mapOf(
+            "familyCode" to code,
+            "parentPin" to settings.parentPin,
+            "checkIntervalSeconds" to settings.checkIntervalSeconds,
+            "faceMatchThreshold" to settings.faceMatchThreshold.toDouble()
+        )
+        db.collection("families").document(code).set(data, SetOptions.merge()).await()
+    }
+
+    suspend fun saveChild(child: ChildProfile) {
+        val code = getSavedFamilyCode()
+        if (code.isBlank()) return
+
+        val db = firestore
+        if (db == null) {
+            val updated = _children.value.filterNot { it.id == child.id } + child
+            _children.value = updated.sortedBy { it.name.lowercase() }
+            saveLocalChildren()
+            return
+        }
+
+        val embeddingsMap = child.faceEmbeddings.mapIndexed { idx, vec ->
+            "sample_$idx" to vec.map { it.toDouble() }
+        }.toMap()
+
+        val data = mapOf(
+            "name" to child.name,
+            "avatarColorHex" to child.avatarColorHex,
+            "dailyLimitMinutes" to child.dailyLimitMinutes,
+            "usedSecondsToday" to child.effectiveUsedSecondsToday(),
+            "bonusMinutesToday" to child.effectiveBonusMinutesToday(),
+            "bedtimeEnabled" to child.bedtimeEnabled,
+            "bedtimeStartHour" to child.bedtimeStartHour,
+            "bedtimeStartMinute" to child.bedtimeStartMinute,
+            "bedtimeEndHour" to child.bedtimeEndHour,
+            "bedtimeEndMinute" to child.bedtimeEndMinute,
+            "forceLocked" to child.forceLocked,
+            "mockingMessage" to child.mockingMessage,
+            "mockingStyle" to child.mockingStyle.name,
+            "lockWallpaper" to child.lockWallpaper.name,
+            "soundEnabled" to child.soundEnabled,
+            "warningMinutesBeforeLock" to child.warningMinutesBeforeLock,
+            "cameraCoverLockEnabled" to child.cameraCoverLockEnabled,
+            "faceEmbeddings" to embeddingsMap,
+            "blockedPackages" to child.blockedPackages.distinct(),
+            "allowedPackages" to child.allowedPackages.distinct(),
+            "perAppLimitsMinutes" to child.perAppLimitsMinutes,
+            "perAppUsedSecondsToday" to child.effectivePerAppUsedSecondsToday(),
+            "topAppsSecondsToday" to child.effectiveTopAppsSecondsToday(),
+            "dailyHistoryMinutes" to child.dailyHistoryMinutes,
+            "lastUpdatedDate" to LocalDate.now().toString()
+        )
+        db.collection("families").document(code)
+            .collection("children").document(child.id)
+            .set(data, SetOptions.merge()).await()
+    }
+
+    suspend fun deleteChild(childId: String) {
+        val code = getSavedFamilyCode()
+        if (code.isBlank()) return
+
+        val db = firestore
+        if (db == null) {
+            _children.value = _children.value.filterNot { it.id == childId }
+            saveLocalChildren()
+            return
+        }
+        db.collection("families").document(code)
+            .collection("children").document(childId)
+            .delete().await()
+    }
+
+    /**
+     * Atomically increments a child's shared screen time across all devices,
+     * updates 7-day daily history, and tracks per-app usage & top apps.
+     */
+    suspend fun incrementChildScreenTime(
+        childId: String,
+        deltaSeconds: Long,
+        foregroundPackage: String = ""
+    ) {
+        val code = getSavedFamilyCode()
+        if (code.isBlank() || deltaSeconds <= 0L) return
+        val today = LocalDate.now().toString()
+        val current = _children.value.find { it.id == childId }
+        val safePkgKey = foregroundPackage.replace('.', '_')
+
+        val baseUsed = if (current != null && current.lastUpdatedDate == today) current.usedSecondsToday else 0L
+        val newUsedSeconds = baseUsed + deltaSeconds
+        val newUsedMinutes = (newUsedSeconds / 60L).toInt()
+
+        val db = firestore
+        if (db == null) {
+            if (current != null) {
+                val baseBonus = if (current.lastUpdatedDate == today) current.bonusMinutesToday else 0
+                val basePerApp = current.effectivePerAppUsedSecondsToday().toMutableMap()
+                val baseTopApps = current.effectiveTopAppsSecondsToday().toMutableMap()
+                if (foregroundPackage.isNotBlank()) {
+                    baseTopApps[foregroundPackage] = (baseTopApps[foregroundPackage] ?: 0L) + deltaSeconds
+                    if (current.perAppLimitsMinutes.containsKey(foregroundPackage)) {
+                        basePerApp[foregroundPackage] = (basePerApp[foregroundPackage] ?: 0L) + deltaSeconds
+                    }
+                }
+                val history = current.dailyHistoryMinutes.toMutableMap()
+                history[today] = newUsedMinutes
+                // Keep last 14 days
+                val trimmedHistory = history.entries.sortedByDescending { it.key }.take(14).associate { it.key to it.value }
+
+                val updated = current.copy(
+                    usedSecondsToday = newUsedSeconds,
+                    bonusMinutesToday = baseBonus,
+                    perAppUsedSecondsToday = basePerApp,
+                    topAppsSecondsToday = baseTopApps,
+                    dailyHistoryMinutes = trimmedHistory,
+                    lastUpdatedDate = today
+                )
+                saveChild(updated)
+            }
+            return
+        }
+
+        val docRef = db.collection("families").document(code)
+            .collection("children").document(childId)
+
+        if (current != null && current.lastUpdatedDate != today) {
+            val newPerApp = if (foregroundPackage.isNotBlank() && current.perAppLimitsMinutes.containsKey(foregroundPackage)) {
+                mapOf(foregroundPackage to deltaSeconds)
+            } else emptyMap()
+            val newTopApps = if (foregroundPackage.isNotBlank()) {
+                mapOf(foregroundPackage to deltaSeconds)
+            } else emptyMap()
+            val history = current.dailyHistoryMinutes.toMutableMap().apply { put(today, (deltaSeconds / 60L).toInt()) }
+            docRef.set(
+                mapOf(
+                    "usedSecondsToday" to deltaSeconds,
+                    "bonusMinutesToday" to 0,
+                    "perAppUsedSecondsToday" to newPerApp,
+                    "topAppsSecondsToday" to newTopApps,
+                    "dailyHistoryMinutes" to history,
+                    "lastUpdatedDate" to today
+                ),
+                SetOptions.merge()
+            ).await()
+        } else {
+            val updates = mutableMapOf<String, Any>(
+                "usedSecondsToday" to FieldValue.increment(deltaSeconds),
+                "dailyHistoryMinutes.$today" to newUsedMinutes,
+                "lastUpdatedDate" to today
+            )
+            if (foregroundPackage.isNotBlank()) {
+                // Use FieldPath-safe map merge for package names containing dots
+                val nextTop = (current?.effectiveTopAppsSecondsToday() ?: emptyMap()).toMutableMap()
+                nextTop[foregroundPackage] = (nextTop[foregroundPackage] ?: 0L) + deltaSeconds
+                updates["topAppsSecondsToday"] = nextTop
+
+                if (current?.perAppLimitsMinutes?.containsKey(foregroundPackage) == true) {
+                    val nextPerApp = current.effectivePerAppUsedSecondsToday().toMutableMap()
+                    nextPerApp[foregroundPackage] = (nextPerApp[foregroundPackage] ?: 0L) + deltaSeconds
+                    updates["perAppUsedSecondsToday"] = nextPerApp
+                }
+            }
+            // Note: safePkgKey kept for reference; map merge handles dots cleanly
+            val _ignore = safePkgKey
+            docRef.set(updates, SetOptions.merge()).await()
+        }
+    }
+
+    suspend fun addBonusMinutes(child: ChildProfile, minutes: Int) {
+        val updated = child.copy(
+            bonusMinutesToday = child.effectiveBonusMinutesToday() + minutes,
+            forceLocked = false,
+            lastUpdatedDate = LocalDate.now().toString()
+        )
+        saveChild(updated)
+        logActivity(
+            ActivityLog(
+                childId = child.id,
+                childName = child.name,
+                deviceId = getOrCreateDeviceId(),
+                deviceName = "Parent Admin",
+                eventType = ActivityEventType.BONUS_TIME_ADDED,
+                message = "Added +$minutes min bonus time for ${child.name}"
+            )
+        )
+    }
+
+    suspend fun setChildForceLock(child: ChildProfile, locked: Boolean) {
+        saveChild(child.copy(forceLocked = locked))
+        logActivity(
+            ActivityLog(
+                childId = child.id,
+                childName = child.name,
+                deviceId = getOrCreateDeviceId(),
+                deviceName = "Parent Admin",
+                eventType = if (locked) ActivityEventType.LOCKED_REMOTE else ActivityEventType.UNLOCKED_REMOTE,
+                message = if (locked) "Parent locked ${child.name}'s devices" else "Parent unlocked ${child.name}'s devices"
+            )
+        )
+    }
+
+    suspend fun updateDeviceStatus(device: ManagedDevice) {
+        val code = getSavedFamilyCode()
+        if (code.isBlank()) return
+
+        val db = firestore
+        if (db == null) {
+            val updated = _devices.value.filterNot { it.deviceId == device.deviceId } + device
+            _devices.value = updated.sortedByDescending { it.lastSeenTimestamp }
+            saveLocalDevices()
+            return
+        }
+
+        val data = mapOf(
+            "deviceName" to device.deviceName,
+            "manufacturer" to device.manufacturer,
+            "model" to device.model,
+            "lastSeenTimestamp" to device.lastSeenTimestamp,
+            "activeChildId" to device.activeChildId,
+            "activeChildName" to device.activeChildName,
+            "isLocked" to device.isLocked,
+            "remoteForceLock" to device.remoteForceLock,
+            "currentForegroundApp" to device.currentForegroundApp,
+            "batteryPercent" to device.batteryPercent,
+            "cameraMonitoringActive" to device.cameraMonitoringActive,
+            "faceRecognitionRequired" to device.faceRecognitionRequired,
+            "assignedChildId" to device.assignedChildId,
+            "assignedChildName" to device.assignedChildName,
+            "iconHidden" to device.iconHidden,
+            "installedApps" to device.installedApps.map {
+                mapOf("packageName" to it.packageName, "appName" to it.appName)
+            }
+        )
+        db.collection("families").document(code)
+            .collection("devices").document(device.deviceId)
+            .set(data, SetOptions.merge()).await()
+    }
+
+    suspend fun setDeviceRemoteForceLock(device: ManagedDevice, locked: Boolean) {
+        updateDeviceStatus(device.copy(remoteForceLock = locked))
+        logActivity(
+            ActivityLog(
+                deviceId = device.deviceId,
+                deviceName = device.deviceName,
+                eventType = if (locked) ActivityEventType.LOCKED_REMOTE else ActivityEventType.UNLOCKED_REMOTE,
+                message = if (locked) "Parent remotely locked ${device.deviceName}" else "Parent remotely unlocked ${device.deviceName}"
+            )
+        )
+    }
+
+    suspend fun logActivity(log: ActivityLog) {
+        val code = getSavedFamilyCode()
+        if (code.isBlank()) return
+
+        val db = firestore
+        if (db == null) {
+            _logs.value = (listOf(log) + _logs.value).take(80)
+            saveLocalLogs()
+            return
+        }
+
+        val data = mapOf(
+            "childId" to log.childId,
+            "childName" to log.childName,
+            "deviceId" to log.deviceId,
+            "deviceName" to log.deviceName,
+            "eventType" to log.eventType.name,
+            "message" to log.message,
+            "timestamp" to log.timestamp
+        )
+        db.collection("families").document(code)
+            .collection("logs").document(log.id)
+            .set(data).await()
+    }
+
+    private fun loadLocalState(code: String) {
+        val settingsJson = prefs.getString(KEY_LOCAL_SETTINGS, null)
+        _settings.value = if (settingsJson != null) {
+            runCatching { gson.fromJson(settingsJson, FamilySettings::class.java) }
+                .getOrDefault(FamilySettings(familyCode = code))
+        } else {
+            FamilySettings(familyCode = code)
+        }
+
+        val childrenJson = prefs.getString(KEY_LOCAL_CHILDREN, null)
+        if (childrenJson != null) {
+            val type = object : TypeToken<List<ChildProfile>>() {}.type
+            _children.value = runCatching<List<ChildProfile>> { gson.fromJson(childrenJson, type) }
+                .getOrDefault(emptyList())
+        }
+
+        val devicesJson = prefs.getString(KEY_LOCAL_DEVICES, null)
+        if (devicesJson != null) {
+            val type = object : TypeToken<List<ManagedDevice>>() {}.type
+            _devices.value = runCatching<List<ManagedDevice>> { gson.fromJson(devicesJson, type) }
+                .getOrDefault(emptyList())
+        }
+
+        val logsJson = prefs.getString(KEY_LOCAL_LOGS, null)
+        if (logsJson != null) {
+            val type = object : TypeToken<List<ActivityLog>>() {}.type
+            _logs.value = runCatching<List<ActivityLog>> { gson.fromJson(logsJson, type) }
+                .getOrDefault(emptyList())
+        }
+    }
+
+    private fun saveLocalChildren() {
+        prefs.edit().putString(KEY_LOCAL_CHILDREN, gson.toJson(_children.value)).apply()
+    }
+
+    private fun saveLocalDevices() {
+        prefs.edit().putString(KEY_LOCAL_DEVICES, gson.toJson(_devices.value)).apply()
+    }
+
+    private fun saveLocalLogs() {
+        prefs.edit().putString(KEY_LOCAL_LOGS, gson.toJson(_logs.value)).apply()
+    }
+}

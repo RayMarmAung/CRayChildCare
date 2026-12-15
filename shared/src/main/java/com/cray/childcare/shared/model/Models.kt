@@ -1,0 +1,199 @@
+package com.cray.childcare.shared.model
+
+import java.time.LocalDate
+import java.time.LocalTime
+import java.util.UUID
+
+enum class MockingStyle(val displayName: String, val emoji: String) {
+    TONGUE_OUT("Cheeky Tongue", "😜"),
+    SILLY_WINK("Silly Wink", "🤪"),
+    LAUGHING_CLOWN("Giggling Clown", "🤡"),
+    SLEEPY_OWL("Sleepy Bedtime", "🦉")
+}
+
+enum class LockWallpaper(val displayName: String, val emoji: String, val previewColorHex: Long) {
+    PINK_CHICKS("Pink Chicks", "🐣", 0xFFF8BBD0),
+    SKY_CLOUDS("Sky Clouds", "☁️", 0xFFB3E5FC),
+    MINT_STARS("Mint Stars", "✨", 0xFFB2DFDB),
+    SUNSET_CANDY("Candy", "🍬", 0xFFFFCCBC),
+    NIGHT_GALAXY("Night Galaxy", "🌙", 0xFF3B1E7A)
+}
+
+enum class LockReason {
+    NONE,
+    TIME_UP,
+    BEDTIME,
+    REMOTE_LOCK,
+    PROHIBITED_APP,
+    APP_TIME_UP,
+    CAMERA_TAMPER
+}
+
+data class InstalledAppInfo(
+    val packageName: String = "",
+    val appName: String = ""
+)
+
+data class ChildProfile(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String = "",
+    val avatarColorHex: Long = 0xFF6C63FF,
+    val dailyLimitMinutes: Int = 60,
+    val usedSecondsToday: Long = 0L,
+    val bonusMinutesToday: Int = 0,
+    val bedtimeEnabled: Boolean = true,
+    val bedtimeStartHour: Int = 21,
+    val bedtimeStartMinute: Int = 0,
+    val bedtimeEndHour: Int = 7,
+    val bedtimeEndMinute: Int = 0,
+    val forceLocked: Boolean = false,
+    val mockingMessage: String = "Haha! Time's up! Go play outside!",
+    val mockingStyle: MockingStyle = MockingStyle.TONGUE_OUT,
+    val lockWallpaper: LockWallpaper = LockWallpaper.PINK_CHICKS,
+    val soundEnabled: Boolean = true,
+    val warningMinutesBeforeLock: Int = 15,
+    val cameraCoverLockEnabled: Boolean = true,
+    val faceEmbeddings: List<List<Float>> = emptyList(),
+    val blockedPackages: List<String> = emptyList(),
+    val allowedPackages: List<String> = emptyList(),
+    val perAppLimitsMinutes: Map<String, Int> = emptyMap(),
+    val perAppUsedSecondsToday: Map<String, Long> = emptyMap(),
+    val topAppsSecondsToday: Map<String, Long> = emptyMap(),
+    val dailyHistoryMinutes: Map<String, Int> = emptyMap(),
+    val lastUpdatedDate: String = LocalDate.now().toString()
+) {
+    fun effectivePerAppUsedSecondsToday(): Map<String, Long> {
+        val today = LocalDate.now().toString()
+        return if (lastUpdatedDate == today) perAppUsedSecondsToday else emptyMap()
+    }
+
+    fun effectiveTopAppsSecondsToday(): Map<String, Long> {
+        val today = LocalDate.now().toString()
+        return if (lastUpdatedDate == today) topAppsSecondsToday else emptyMap()
+    }
+
+    fun isAppOverLimit(packageName: String): Boolean {
+        val limitMin = perAppLimitsMinutes[packageName] ?: return false
+        val usedSec = effectivePerAppUsedSecondsToday()[packageName] ?: 0L
+        return usedSec >= limitMin * 60L
+    }
+    fun effectiveUsedSecondsToday(): Long {
+        val today = LocalDate.now().toString()
+        return if (lastUpdatedDate == today) usedSecondsToday else 0L
+    }
+
+    fun effectiveBonusMinutesToday(): Int {
+        val today = LocalDate.now().toString()
+        return if (lastUpdatedDate == today) bonusMinutesToday else 0
+    }
+
+    fun totalAllowedSeconds(): Long {
+        return (dailyLimitMinutes + effectiveBonusMinutesToday()).coerceAtLeast(1) * 60L
+    }
+
+    fun remainingSeconds(): Long {
+        return (totalAllowedSeconds() - effectiveUsedSecondsToday()).coerceAtLeast(0L)
+    }
+
+    fun progressFraction(): Float {
+        val total = totalAllowedSeconds().toFloat()
+        if (total <= 0f) return 1f
+        return (effectiveUsedSecondsToday().toFloat() / total).coerceIn(0f, 1f)
+    }
+
+    fun isTimeUp(): Boolean = effectiveUsedSecondsToday() >= totalAllowedSeconds()
+
+    fun isBedtimeNow(now: LocalTime = LocalTime.now()): Boolean {
+        if (!bedtimeEnabled) return false
+        val start = LocalTime.of(bedtimeStartHour.coerceIn(0, 23), bedtimeStartMinute.coerceIn(0, 59))
+        val end = LocalTime.of(bedtimeEndHour.coerceIn(0, 23), bedtimeEndMinute.coerceIn(0, 59))
+        return if (start.isAfter(end)) {
+            // Overnight window e.g. 21:00 -> 07:00
+            !now.isBefore(start) || now.isBefore(end)
+        } else {
+            !now.isBefore(start) && now.isBefore(end)
+        }
+    }
+
+    fun currentLockReason(): LockReason = when {
+        forceLocked -> LockReason.REMOTE_LOCK
+        isBedtimeNow() -> LockReason.BEDTIME
+        isTimeUp() -> LockReason.TIME_UP
+        else -> LockReason.NONE
+    }
+
+    fun shouldLockNow(): Boolean = currentLockReason() != LockReason.NONE
+
+    fun formattedUsedTime(): String {
+        val secs = effectiveUsedSecondsToday()
+        val mins = secs / 60
+        val hrs = mins / 60
+        val remMins = mins % 60
+        return if (hrs > 0) "${hrs}h ${remMins}m" else "${mins}m"
+    }
+
+    fun formattedAllowedTime(): String {
+        val totalMins = dailyLimitMinutes + effectiveBonusMinutesToday()
+        val hrs = totalMins / 60
+        val remMins = totalMins % 60
+        return if (hrs > 0 && remMins > 0) "${hrs}h ${remMins}m"
+        else if (hrs > 0) "${hrs}h"
+        else "${totalMins}m"
+    }
+}
+
+data class ManagedDevice(
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val manufacturer: String = "",
+    val model: String = "",
+    val lastSeenTimestamp: Long = System.currentTimeMillis(),
+    val activeChildId: String? = null,
+    val activeChildName: String? = null,
+    val isLocked: Boolean = false,
+    val remoteForceLock: Boolean = false,
+    val currentForegroundApp: String = "",
+    val batteryPercent: Int = 100,
+    val cameraMonitoringActive: Boolean = false,
+    val faceRecognitionRequired: Boolean = true,
+    val assignedChildId: String? = null,
+    val assignedChildName: String? = null,
+    val iconHidden: Boolean = false,
+    val installedApps: List<InstalledAppInfo> = emptyList()
+) {
+    fun isOnline(): Boolean = (System.currentTimeMillis() - lastSeenTimestamp) < 120_000L
+}
+
+enum class ActivityEventType {
+    FACE_DETECTED,
+    LOCKED_TIME_UP,
+    LOCKED_BEDTIME,
+    LOCKED_REMOTE,
+    UNLOCKED_PIN,
+    UNLOCKED_REMOTE,
+    BONUS_TIME_ADDED,
+    DEVICE_PAIRED,
+    BLOCKED_APP_OPENED,
+    WARNING_SHOWN,
+    APP_LIMIT_REACHED,
+    CAMERA_COVERED_TAMPER,
+    PERMISSION_TAMPER
+}
+
+data class ActivityLog(
+    val id: String = UUID.randomUUID().toString(),
+    val childId: String? = null,
+    val childName: String? = null,
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val eventType: ActivityEventType = ActivityEventType.FACE_DETECTED,
+    val message: String = "",
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+data class FamilySettings(
+    val familyCode: String = "",
+    val parentPin: String = "1234",
+    val checkIntervalSeconds: Int = 15,
+    val faceMatchThreshold: Float = 0.72f
+)
