@@ -137,6 +137,7 @@ private fun AdminAppRoot() {
     val devices by repository.devices.collectAsState()
     val logs by repository.logs.collectAsState()
     val settings by repository.settings.collectAsState()
+    val cloudRestConnected by repository.cloudRestConnected.collectAsState()
 
     var familyCode by remember { mutableStateOf(repository.getSavedFamilyCode()) }
     var currentTab by remember { mutableStateOf(AdminTab.CHILDREN) }
@@ -201,10 +202,11 @@ private fun AdminAppRoot() {
                         Column {
                             Text("CRayAdmin", color = Color.White, fontWeight = FontWeight.Bold)
                             Text(
-                                text = if (repository.isCloudAvailable) {
-                                    "Family: $familyCode • Cloud Sync"
-                                } else {
-                                    "Family: $familyCode • Wi-Fi: ${wifiIp.ifBlank { "Ready" }}"
+                                text = when {
+                                    repository.isCloudAvailable || cloudRestConnected ->
+                                        "Family: $familyCode • Cloud Sync (4G/5G & Wi-Fi)"
+                                    else ->
+                                        "Family: $familyCode • Wi-Fi: ${wifiIp.ifBlank { "Ready" }}"
                                 },
                                 color = Color.White.copy(alpha = 0.85f),
                                 style = MaterialTheme.typography.labelSmall
@@ -390,8 +392,24 @@ private fun AdminAppRoot() {
 
                 AdminTab.SETTINGS -> SettingsTab(
                     settings = settings.copy(familyCode = familyCode),
-                    isCloudAvailable = repository.isCloudAvailable,
+                    isCloudAvailable = repository.isCloudAvailable || cloudRestConnected,
                     wifiIp = wifiIp,
+                    savedCloudUrl = repository.getSavedCloudSyncUrl(),
+                    onSaveCloudUrl = { url ->
+                        repository.saveCloudSyncUrl(url)
+                        repository.startListening(familyCode)
+                        scope.launch {
+                            // Push current family data to the new cloud DB immediately
+                            repository.saveSettings(settings.copy(familyCode = familyCode))
+                            children.forEach { repository.saveChild(it) }
+                        }
+                        Toast.makeText(
+                            context,
+                            if (url.isBlank()) "Switched to Home Wi-Fi Sync"
+                            else "Cloud Sync URL saved! Works on 4G/5G & Wi-Fi!",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    },
                     onSaveSettings = { updated ->
                         scope.launch {
                             repository.saveSettings(updated)
@@ -1139,12 +1157,15 @@ private fun SettingsTab(
     settings: FamilySettings,
     isCloudAvailable: Boolean,
     wifiIp: String,
+    savedCloudUrl: String,
+    onSaveCloudUrl: (String) -> Unit,
     onSaveSettings: (FamilySettings) -> Unit,
     onCopyCode: () -> Unit
 ) {
     var pin by remember(settings.parentPin) { mutableStateOf(settings.parentPin) }
     var interval by remember(settings.checkIntervalSeconds) { mutableIntStateOf(settings.checkIntervalSeconds) }
     var threshold by remember(settings.faceMatchThreshold) { mutableFloatStateOf(settings.faceMatchThreshold) }
+    var cloudUrl by remember(savedCloudUrl) { mutableStateOf(savedCloudUrl) }
 
     Column(
         modifier = Modifier
@@ -1175,13 +1196,43 @@ private fun SettingsTab(
                 }
                 Text(
                     text = if (isCloudAvailable) {
-                        "Firebase Cloud Sync is active."
+                        "Cloud Sync is ACTIVE (works anywhere over 4G/5G Mobile Data or Wi-Fi!)."
                     } else {
-                        "Home Wi-Fi Auto-Sync is active! Keep CRayAdmin open on the same Wi-Fi as your child's devices (Admin IP: ${wifiIp.ifBlank { "Connect to Wi-Fi" }}). For sync outside home Wi-Fi, add Firebase google-services.json."
+                        "Home Wi-Fi Auto-Sync is active (Admin IP: ${wifiIp.ifBlank { "Connect to Wi-Fi" }}). Add a free Cloud Sync URL below to also work over 4G/5G Mobile Data!"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        }
+
+        // Mobile Data / Anywhere Internet Cloud Sync Card
+        Card(elevation = CardDefaults.cardElevation(2.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Mobile Data / Internet Cloud Sync",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "Paste a free Firebase Realtime Database URL (from console.firebase.google.com -> Realtime Database) here AND in CRayChild to control devices anywhere over 4G/5G mobile data!",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = cloudUrl,
+                    onValueChange = { cloudUrl = it.trim() },
+                    label = { Text("Firebase Realtime DB URL") },
+                    placeholder = { Text("https://your-project-default-rtdb.firebaseio.com") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = { onSaveCloudUrl(cloudUrl) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Save & Activate Mobile Data Sync")
+                }
             }
         }
 

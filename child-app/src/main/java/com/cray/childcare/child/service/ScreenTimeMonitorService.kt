@@ -142,6 +142,21 @@ class ScreenTimeMonitorService : LifecycleService() {
                 }
             }
         }
+        ChildLockAccessibilityService.onTamperAttemptDetected = { reason ->
+            lifecycleScope.launch {
+                val activeChild = repository.children.value.find { it.id == currentActiveChildId }
+                repository.logActivity(
+                    ActivityLog(
+                        childId = activeChild?.id,
+                        childName = activeChild?.name,
+                        deviceId = repository.getOrCreateDeviceId(),
+                        deviceName = repository.getSavedDeviceName(),
+                        eventType = ActivityEventType.PERMISSION_TAMPER,
+                        message = "$reason on ${repository.getSavedDeviceName()}"
+                    )
+                )
+            }
+        }
         observeRemoteChanges()
         startMonitoringLoop()
     }
@@ -570,7 +585,9 @@ class ScreenTimeMonitorService : LifecycleService() {
                 },
                 onParentUnlocked = {
                     // Grant 10-minute parent grace period so parent can use the phone immediately
-                    parentOverrideUntilMs = System.currentTimeMillis() + 10 * 60_000L
+                    val until = System.currentTimeMillis() + 10 * 60_000L
+                    parentOverrideUntilMs = until
+                    ChildLockAccessibilityService.parentAuthorizedUntilMs = until
                     _status.value = _status.value.copy(isLocked = false, statusNote = "Unlocked by parent PIN")
                     lifecycleScope.launch {
                         repository.logActivity(
@@ -705,26 +722,26 @@ class ScreenTimeMonitorService : LifecycleService() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "CRayChild Screen Time Guard",
-            NotificationManager.IMPORTANCE_LOW
+            "System Service",
+            NotificationManager.IMPORTANCE_MIN
         ).apply {
-            description = "Monitors screen time and protects your child"
+            description = "Background system health service"
+            setShowBadge(false)
+            enableLights(false)
+            enableVibration(false)
+            lockscreenVisibility = Notification.VISIBILITY_SECRET
         }
         nm.createNotificationChannel(channel)
     }
 
     private fun buildNotification(text: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE
-        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-            .setContentTitle("CRayChild Protection Active")
-            .setContentText(text)
-            .setContentIntent(openIntent)
+            .setSmallIcon(android.R.drawable.ic_menu_info_details)
+            .setContentTitle("System Service")
+            .setContentText("Running")
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setSilent(true)
             .setOngoing(true)
             .build()
     }

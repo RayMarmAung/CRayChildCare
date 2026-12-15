@@ -44,6 +44,7 @@ class FamilyRepository(
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_FACE_RECOG_REQUIRED = "face_recog_required"
         private const val KEY_ADMIN_HOST_IP = "admin_host_ip"
+        private const val KEY_CLOUD_SYNC_URL = "cloud_sync_url"
         private const val KEY_LOCAL_CHILDREN = "local_children_json"
         private const val KEY_LOCAL_DEVICES = "local_devices_json"
         private const val KEY_LOCAL_LOGS = "local_logs_json"
@@ -53,9 +54,13 @@ class FamilyRepository(
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val gson = Gson()
     private val lanSync = LanSyncEngine(context, isAdminHost)
+    private val cloudRestSync = CloudRestSyncEngine()
 
     private val _lanConnected = MutableStateFlow(false)
     val lanConnected: StateFlow<Boolean> = _lanConnected.asStateFlow()
+
+    private val _cloudRestConnected = MutableStateFlow(false)
+    val cloudRestConnected: StateFlow<Boolean> = _cloudRestConnected.asStateFlow()
 
     val isCloudAvailable: Boolean = try {
         FirebaseApp.getApps(context).isNotEmpty()
@@ -127,6 +132,12 @@ class FamilyRepository(
         prefs.edit().putString(KEY_ADMIN_HOST_IP, ip.trim()).apply()
     }
 
+    fun getSavedCloudSyncUrl(): String = prefs.getString(KEY_CLOUD_SYNC_URL, "") ?: ""
+
+    fun saveCloudSyncUrl(url: String) {
+        prefs.edit().putString(KEY_CLOUD_SYNC_URL, cloudRestSync.normalizeBaseUrl(url)).apply()
+    }
+
     fun getLocalWifiIp(): String = lanSync.getLocalWifiIpAddress()
 
     fun getDiscoveredAdminIp(): String = lanSync.discoveredAdminHost ?: getSavedAdminHostIp()
@@ -145,6 +156,33 @@ class FamilyRepository(
         val db = firestore
         if (db == null) {
             loadLocalState(code)
+            val cloudUrl = getSavedCloudSyncUrl()
+            if (cloudUrl.isNotBlank()) {
+                // Cloud REST Sync over 4G/5G Mobile Data & any Wi-Fi!
+                cloudRestSync.startPolling(
+                    baseUrlProvider = { getSavedCloudSyncUrl() },
+                    familyCodeProvider = { getSavedFamilyCode() },
+                    onStateFetched = { s, c, d, l ->
+                        _cloudRestConnected.value = true
+                        if (s != null) {
+                            _settings.value = s
+                            prefs.edit().putString(KEY_LOCAL_SETTINGS, gson.toJson(s)).apply()
+                        }
+                        if (c.isNotEmpty() || !isAdminHost) {
+                            _children.value = c
+                            saveLocalChildren()
+                        }
+                        if (d.isNotEmpty() || isAdminHost) {
+                            _devices.value = d
+                            saveLocalDevices()
+                        }
+                        if (l.isNotEmpty()) {
+                            _logs.value = l
+                            saveLocalLogs()
+                        }
+                    }
+                )
+            }
             if (isAdminHost) {
                 lanSync.startAdminHost(
                     familyCodeProvider = { getSavedFamilyCode() },
@@ -360,7 +398,9 @@ class FamilyRepository(
         logsListener?.remove()
         settingsListener?.remove()
         lanSync.stop()
+        cloudRestSync.stop()
         _lanConnected.value = false
+        _cloudRestConnected.value = false
     }
 
     suspend fun saveSettings(settings: FamilySettings) {
@@ -372,6 +412,13 @@ class FamilyRepository(
         val db = firestore
         if (db == null) {
             prefs.edit().putString(KEY_LOCAL_SETTINGS, gson.toJson(_settings.value)).apply()
+            val cloudUrl = getSavedCloudSyncUrl()
+            if (cloudUrl.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    val ok = cloudRestSync.putSettings(cloudUrl, code, _settings.value)
+                    if (ok) _cloudRestConnected.value = true
+                }
+            }
             return
         }
 
@@ -393,6 +440,13 @@ class FamilyRepository(
             val updated = _children.value.filterNot { it.id == child.id } + child
             _children.value = updated.sortedBy { it.name.lowercase() }
             saveLocalChildren()
+            val cloudUrl = getSavedCloudSyncUrl()
+            if (cloudUrl.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    val ok = cloudRestSync.putChild(cloudUrl, code, child)
+                    if (ok) _cloudRestConnected.value = true
+                }
+            }
             return
         }
 
@@ -440,6 +494,12 @@ class FamilyRepository(
         if (db == null) {
             _children.value = _children.value.filterNot { it.id == childId }
             saveLocalChildren()
+            val cloudUrl = getSavedCloudSyncUrl()
+            if (cloudUrl.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    cloudRestSync.deleteChild(cloudUrl, code, childId)
+                }
+            }
             return
         }
         db.collection("families").document(code)
@@ -469,6 +529,15 @@ class FamilyRepository(
         val db = firestore
         if (db == null) {
             applyLocalTimeIncrement(childId, deltaSeconds, foregroundPackage)
+            val cloudUrl = getSavedCloudSyncUrl()
+            if (cloudUrl.isNotBlank()) {
+                val updatedChild = _children.value.find { it.id == childId }
+                if (updatedChild != null) {
+                    withContext(Dispatchers.IO) {
+                        cloudRestSync.putChild(cloudUrl, code, updatedChild)
+                    }
+                }
+            }
             if (!isAdminHost) {
                 withContext(Dispatchers.IO) {
                     lanSync.pushTimeIncrement(
@@ -566,12 +635,29 @@ class FamilyRepository(
 
         val db = firestore
         if (db == null) {
-            val updated = _devices.value.filterNot { it.deviceId == device.deviceId } + device
+            val existing = _devices.value.find { it.deviceId == device.deviceId }
+            val toSave = if (!isAdminHost && existing != null) {
+                device.copy(
+                    remoteForceLock = existing.remoteForceLock,
+                    iconHidden = existing.iconHidden,
+                    faceRecognitionRequired = existing.faceRecognitionRequired,
+                    assignedChildId = existing.assignedChildId,
+                    assignedChildName = existing.assignedChildName
+                )
+            } else device
+            val updated = _devices.value.filterNot { it.deviceId == toSave.deviceId } + toSave
             _devices.value = updated.sortedByDescending { it.lastSeenTimestamp }
             saveLocalDevices()
+            val cloudUrl = getSavedCloudSyncUrl()
+            if (cloudUrl.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    val ok = cloudRestSync.putDevice(cloudUrl, code, toSave)
+                    if (ok) _cloudRestConnected.value = true
+                }
+            }
             if (!isAdminHost) {
                 withContext(Dispatchers.IO) {
-                    val ok = lanSync.pushDeviceHeartbeat(code, getSavedAdminHostIp(), device)
+                    val ok = lanSync.pushDeviceHeartbeat(code, getSavedAdminHostIp(), toSave)
                     if (ok) _lanConnected.value = true
                 }
             }
@@ -623,6 +709,12 @@ class FamilyRepository(
         if (db == null) {
             _logs.value = (listOf(log) + _logs.value).take(80)
             saveLocalLogs()
+            val cloudUrl = getSavedCloudSyncUrl()
+            if (cloudUrl.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    cloudRestSync.putLog(cloudUrl, code, log)
+                }
+            }
             if (!isAdminHost) {
                 withContext(Dispatchers.IO) {
                     lanSync.pushActivityLog(code, getSavedAdminHostIp(), log)

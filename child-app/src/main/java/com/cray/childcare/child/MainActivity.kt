@@ -118,13 +118,17 @@ private fun ChildDaemonSetupRoot() {
     val children by repository.children.collectAsState()
     val settings by repository.settings.collectAsState()
     val lanConnected by repository.lanConnected.collectAsState()
+    val cloudRestConnected by repository.cloudRestConnected.collectAsState()
     val monitorStatus by ScreenTimeMonitorService.status.collectAsState()
 
     var familyCodeInput by remember { mutableStateOf(repository.getSavedFamilyCode()) }
     var deviceNameInput by remember { mutableStateOf(repository.getSavedDeviceName()) }
     var adminIpInput by remember { mutableStateOf(repository.getSavedAdminHostIp()) }
+    var cloudUrlInput by remember { mutableStateOf(repository.getSavedCloudSyncUrl()) }
     var faceRecogRequired by remember { mutableStateOf(repository.getLocalFaceRecognitionRequired()) }
     var isPaired by remember { mutableStateOf(repository.getSavedFamilyCode().isNotBlank()) }
+    var parentAuthenticated by remember { mutableStateOf(repository.getSavedFamilyCode().isBlank()) }
+    var gatePinInput by remember { mutableStateOf("") }
     var showStopPinDialog by remember { mutableStateOf(false) }
     var permissionRefreshTick by remember { mutableIntStateOf(0) }
 
@@ -145,8 +149,8 @@ private fun ChildDaemonSetupRoot() {
         }
     }
 
-    LaunchedEffect(lanConnected, isPaired) {
-        if (lanConnected && isPaired) {
+    LaunchedEffect(lanConnected, cloudRestConnected, isPaired) {
+        if ((lanConnected || cloudRestConnected) && isPaired) {
             val dev = ManagedDevice(
                 deviceId = repository.getOrCreateDeviceId(),
                 deviceName = repository.getSavedDeviceName(),
@@ -158,6 +162,64 @@ private fun ChildDaemonSetupRoot() {
             )
             repository.updateDeviceStatus(dev)
         }
+    }
+
+    // Parent PIN Gate: once paired, children cannot open or change settings without Parent PIN!
+    if (isPaired && !parentAuthenticated) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                Icons.Default.Shield,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(64.dp)
+            )
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "System Guard Protected",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Enter Parent PIN to access settings.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(20.dp))
+            OutlinedTextField(
+                value = gatePinInput,
+                onValueChange = { gatePinInput = it.filter { c -> c.isDigit() }.take(6) },
+                label = { Text("Parent PIN") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = {
+                    val expected = settings.parentPin.ifBlank { "1234" }
+                    if (gatePinInput == expected) {
+                        parentAuthenticated = true
+                        ChildLockAccessibilityService.parentAuthorizedUntilMs =
+                            System.currentTimeMillis() + 5 * 60_000L
+                    } else {
+                        gatePinInput = ""
+                        Toast.makeText(context, "Incorrect Parent PIN", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+            ) {
+                Text("Unlock Parent Settings")
+            }
+        }
+        return
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -208,7 +270,7 @@ private fun ChildDaemonSetupRoot() {
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // Mode info card
-            val isConnected = repository.isCloudAvailable || lanConnected
+            val isConnected = repository.isCloudAvailable || cloudRestConnected || lanConnected
             Card(
                 colors = CardDefaults.cardColors(
                     containerColor = if (isConnected) Color(0xFFE8F5E9) else Color(0xFFFFF8E1)
@@ -228,14 +290,14 @@ private fun ChildDaemonSetupRoot() {
                     Spacer(Modifier.width(10.dp))
                     Text(
                         text = when {
-                            repository.isCloudAvailable ->
-                                "Cloud Sync Active • ${children.size} child profile(s) synced from CRayAdmin."
+                            repository.isCloudAvailable || cloudRestConnected ->
+                                "Cloud Sync Active (4G/5G & Wi-Fi) • ${children.size} child profile(s) synced!"
                             lanConnected ->
                                 "Connected to CRayAdmin on Wi-Fi (${repository.getDiscoveredAdminIp()}) • ${children.size} child profile(s) synced!"
                             isPaired ->
-                                "Searching for CRayAdmin on same Wi-Fi... Keep CRayAdmin open or enter Admin Wi-Fi IP below."
+                                "Connecting... Keep CRayAdmin open on same Wi-Fi, or enter Cloud Sync URL below for Mobile Data."
                             else ->
-                                "Enter the Family Code from CRayAdmin on the same Wi-Fi to auto-connect."
+                                "Enter Family Code from CRayAdmin (works on same Wi-Fi, or add Cloud Sync URL for 4G/5G Mobile Data)."
                         },
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -271,10 +333,18 @@ private fun ChildDaemonSetupRoot() {
                     )
                     if (!repository.isCloudAvailable) {
                         OutlinedTextField(
+                            value = cloudUrlInput,
+                            onValueChange = { cloudUrlInput = it.trim() },
+                            label = { Text("Cloud Sync URL (For Mobile Data / Internet)") },
+                            placeholder = { Text("https://your-app-default-rtdb.firebaseio.com") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
                             value = adminIpInput,
                             onValueChange = { adminIpInput = it.trim() },
-                            label = { Text("Admin Wi-Fi IP (Optional — auto-detected)") },
-                            placeholder = { Text("e.g. 192.168.1.10 (leave blank for auto)") },
+                            label = { Text("Admin Wi-Fi IP (Optional — auto on same Wi-Fi)") },
+                            placeholder = { Text("Leave blank for auto-discovery") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -314,6 +384,7 @@ private fun ChildDaemonSetupRoot() {
                             repository.saveFamilyCode(code)
                             repository.saveDeviceName(deviceNameInput.ifBlank { "Child Device" })
                             repository.saveAdminHostIp(adminIpInput)
+                            repository.saveCloudSyncUrl(cloudUrlInput)
                             isPaired = true
                             scope.launch {
                                 repository.startListening(code)
