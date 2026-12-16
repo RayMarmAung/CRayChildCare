@@ -1656,11 +1656,16 @@ private fun EditChildDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Text("Daily Shared Limit: $dailyLimit min", fontWeight = FontWeight.SemiBold)
+                val limitLabel = if (dailyLimit >= 60) {
+                    val h = dailyLimit / 60
+                    val m = dailyLimit % 60
+                    if (m > 0) "$dailyLimit min (${h}h ${m}m)" else "$dailyLimit min (${h}h)"
+                } else "$dailyLimit min"
+                Text("Daily Shared Limit: $limitLabel", fontWeight = FontWeight.SemiBold)
                 Slider(
-                    value = dailyLimit.toFloat(),
-                    onValueChange = { dailyLimit = (it.toInt() / 5) * 5 },
-                    valueRange = 15f..240f
+                    value = dailyLimit.toFloat().coerceIn(15f, 360f),
+                    onValueChange = { dailyLimit = ((it.toInt() / 5) * 5).coerceIn(15, 360) },
+                    valueRange = 15f..360f
                 )
 
                 Row(
@@ -1930,7 +1935,7 @@ private fun EditChildDialog(
                         onSave(
                             initial.copy(
                                 name = name.trim(),
-                                dailyLimitMinutes = dailyLimit.coerceAtLeast(5),
+                                dailyLimitMinutes = dailyLimit.coerceIn(15, 360),
                                 bedtimeEnabled = bedtimeEnabled,
                                 bedtimeStartHour = bedtimeStart,
                                 bedtimeEndHour = bedtimeEnd,
