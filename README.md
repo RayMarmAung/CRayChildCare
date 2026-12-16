@@ -17,7 +17,7 @@
 1. **`CRayChild` (`child-app`, disguised as `System Guard`)** — Lightweight background daemon APK installed on your children's tablets and shared parent phones.
 2. **`CRayAdmin` (`admin-app`)** — Parent control center APK installed on Mom/Dad's phone to enroll children, manage screen time & healthy breaks, set app rules, upload PDF class review sheets, make instant voice calls to tablets, customize cute animated lock screens, and monitor running apps in real time.
 
-> Download the latest signed APKs from the **[GitHub Releases](https://github.com/RayMarmAung/CRayChildCare/releases)** page.
+> Download the latest signed APKs from the **[GitHub Releases](https://github.com/RayMarmAung/CRayChildCare/releases)** page. See **[CHANGELOG.md](CHANGELOG.md)** for the full fix log.
 
 ---
 

@@ -2,6 +2,7 @@ package com.cray.childcare.shared
 
 import com.cray.childcare.shared.data.CloudRestSyncEngine
 import com.cray.childcare.shared.model.ChildProfile
+import com.cray.childcare.shared.model.DailyTimeSlots
 import com.cray.childcare.shared.model.FamilySettings
 import com.cray.childcare.shared.model.LockReason
 import com.cray.childcare.shared.model.LockWallpaper
@@ -404,6 +405,18 @@ class CRayChildCareEndToEndTest {
         assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("မင်္ဂလာပါ", "မင်္ဂလာပါ"))
         assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("ထမင်းစားမယ်", "ထမင်းစားမယ်"))
         assertFalse(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("ရေသောက်မယ်", "ထမင်းစားမယ်"))
+
+        // Multi-device simultaneous usage deduplication (using 2 tablets at same time = 1x wall-clock!)
+        val zone = java.time.ZoneId.systemDefault()
+        val baseMs = LocalDate.now(zone).atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
+        // Tablet 1 used 10:00 -> 10:10 (600s)
+        val tab1Bits = DailyTimeSlots.markRange(ByteArray(DailyTimeSlots.RAW_BYTES), baseMs, baseMs + 595_000L, zone)
+        val tab1Enc = DailyTimeSlots.encode(tab1Bits)
+        // Tablet 2 used simultaneously 10:00 -> 10:10 (overlap!) AND 10:10 -> 10:25 (+900s non-overlapping)
+        val tab2Bits = DailyTimeSlots.markRange(ByteArray(DailyTimeSlots.RAW_BYTES), baseMs, baseMs + 1_495_000L, zone)
+        val tab2Enc = DailyTimeSlots.encode(tab2Bits)
+        val unionEnc = DailyTimeSlots.unionEncoded(listOf(tab1Enc, tab2Enc))
+        assertEquals(1500L, DailyTimeSlots.countSecondsFromEncoded(unionEnc)) // 25m exact, NOT 35m!
 
         // Vocabulary with minor spelling typo
         assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("photosinthesis", "photosynthesis"))

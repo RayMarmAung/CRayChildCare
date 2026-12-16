@@ -5,6 +5,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -370,13 +371,64 @@ class ScreenTimeMonitorService : LifecycleService() {
         }
     }
 
+    private fun isDeviceScreenCurrentlyOn(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isInteractive ?: isScreenInteractive
+        } catch (_: Exception) {
+            isScreenInteractive
+        }
+    }
+
+    /**
+     * Computes exact screen-on seconds between [fromMs] and [toMs] even if Honor/Xiaomi
+     * battery saver throttled the background coroutine for several minutes while YouTube/games played!
+     */
+    private fun computeExactInteractiveSeconds(fromMs: Long, toMs: Long): Int {
+        val rawSec = ((toMs - fromMs) / 1000L).coerceIn(1L, 3600L)
+        if (rawSec <= 15L) return rawSec.toInt()
+        return try {
+            val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return rawSec.toInt()
+            val events = usm.queryEvents(fromMs, toMs)
+            val ev = UsageEvents.Event()
+            var interactive = true
+            var segStart = fromMs
+            var activeMs = 0L
+            while (events.hasNextEvent()) {
+                events.getNextEvent(ev)
+                when (ev.eventType) {
+                    UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
+                        if (interactive) {
+                            activeMs += (ev.timeStamp - segStart).coerceAtLeast(0L)
+                            interactive = false
+                        }
+                    }
+                    UsageEvents.Event.SCREEN_INTERACTIVE -> {
+                        if (!interactive) {
+                            segStart = ev.timeStamp
+                            interactive = true
+                        }
+                    }
+                }
+            }
+            if (interactive) {
+                activeMs += (toMs - segStart).coerceAtLeast(0L)
+            }
+            (activeMs / 1000L).coerceIn(1L, rawSec).toInt()
+        } catch (_: Exception) {
+            rawSec.toInt()
+        }
+    }
+
     private fun startMonitoringLoop() {
         lifecycleScope.launch {
             while (isActive) {
                 val now = System.currentTimeMillis()
+                val screenOn = isDeviceScreenCurrentlyOn()
+                isScreenInteractive = screenOn
                 val faceIntervalMs = repository.settings.value.checkIntervalSeconds.coerceIn(5, 120) * 1000L
                 val tickSec = if (lastUsageTickMs > 0L) {
-                    ((now - lastUsageTickMs) / 1000L).coerceIn(1L, 30L).toInt()
+                    computeExactInteractiveSeconds(lastUsageTickMs, now)
                 } else {
                     5
                 }
@@ -386,7 +438,7 @@ class ScreenTimeMonitorService : LifecycleService() {
                         // Re-check clock every tick so bedtime (e.g., 21:00 -> 07:00) and
                         // midnight daily-limit resets automatically unlock without manual action!
                         checkAutoUnlockIfLockExpired()
-                    } else if (isScreenInteractive) {
+                    } else if (screenOn) {
                         lastUsageTickMs = now
                         runSingleFaceCheck(tickSec, faceIntervalMs)
                     } else {
@@ -941,7 +993,10 @@ class ScreenTimeMonitorService : LifecycleService() {
             assignedChildId = existing?.assignedChildId,
             assignedChildName = existing?.assignedChildName,
             iconHidden = LauncherIconHelper.isIconHidden(applicationContext),
-            installedApps = cachedInstalledApps
+            installedApps = cachedInstalledApps,
+            dailyUsageDate = java.time.LocalDate.now().toString(),
+            dailyUsedSecondsByChild = repository.getLocalDeviceUsageByChildToday(),
+            dailySlotBitsByChild = repository.getLocalDeviceSlotBitsByChildToday()
         )
         repository.updateDeviceStatus(device)
     }

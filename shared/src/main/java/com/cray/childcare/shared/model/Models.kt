@@ -216,7 +216,10 @@ data class ManagedDevice(
     val assignedChildId: String? = null,
     val assignedChildName: String? = null,
     val iconHidden: Boolean = false,
-    val installedApps: List<InstalledAppInfo> = emptyList()
+    val installedApps: List<InstalledAppInfo> = emptyList(),
+    val dailyUsageDate: String = LocalDate.now().toString(),
+    val dailyUsedSecondsByChild: Map<String, Long> = emptyMap(),
+    val dailySlotBitsByChild: Map<String, String> = emptyMap()
 ) {
     fun isOnline(): Boolean = (System.currentTimeMillis() - lastSeenTimestamp) < 120_000L
 }

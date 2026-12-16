@@ -164,7 +164,10 @@ class CloudRestSyncEngine {
             "activeRunningApps" to device.activeRunningApps,
             "batteryPercent" to device.batteryPercent,
             "cameraMonitoringActive" to device.cameraMonitoringActive,
-            "installedApps" to device.installedApps
+            "installedApps" to device.installedApps,
+            "dailyUsageDate" to device.dailyUsageDate,
+            "dailyUsedSecondsByChild" to device.dailyUsedSecondsByChild,
+            "dailySlotBitsByChild" to device.dailySlotBitsByChild
         )
         return request("PATCH", "$base/families/$familyCode/devices/${device.deviceId}.json", gson.toJson(payload))
     }
