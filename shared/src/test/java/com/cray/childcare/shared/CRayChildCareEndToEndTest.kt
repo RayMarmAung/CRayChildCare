@@ -1,0 +1,440 @@
+package com.cray.childcare.shared
+
+import com.cray.childcare.shared.data.CloudRestSyncEngine
+import com.cray.childcare.shared.model.ChildProfile
+import com.cray.childcare.shared.model.FamilySettings
+import com.cray.childcare.shared.model.LockReason
+import com.cray.childcare.shared.model.LockWallpaper
+import com.cray.childcare.shared.model.ManagedDevice
+import com.cray.childcare.shared.model.MockingStyle
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.ServerSocket
+import java.time.LocalDate
+import java.time.LocalTime
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
+/**
+ * End-to-end tests for CRayChildCare:
+ * - Simulates a real Firebase Realtime Database HTTP server (strictly rejecting '.' in JSON keys
+ *   and supporting X-HTTP-Method-Override: PATCH)
+ * - Verifies Device Registration, Remote Lock/Unlock with concurrent Child heartbeats (zero race!),
+ *   Live Lock Text, Extend Time 1-30m, App Rules (Block/Limit/Allow), Bedtime, 15m Warning,
+ *   and Default Pink Chicks Wallpaper.
+ */
+class CRayChildCareEndToEndTest {
+
+    private lateinit var mockServer: ServerSocket
+    private var serverPort: Int = 0
+    @Volatile
+    private var running = false
+    private val dbRoot = JsonObject()
+    private val engine = CloudRestSyncEngine()
+
+    @Before
+    fun startMockFirebaseRtdb() {
+        mockServer = ServerSocket(0)
+        serverPort = mockServer.localPort
+        running = true
+        thread(isDaemon = true) {
+            while (running && !mockServer.isClosed) {
+                val client = try {
+                    mockServer.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                handleRequest(client)
+            }
+        }
+    }
+
+    @After
+    fun stopMockFirebaseRtdb() {
+        running = false
+        engine.stop()
+        try {
+            mockServer.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handleRequest(socket: java.net.Socket) {
+        socket.use { s ->
+            val rawIn = s.getInputStream()
+            val headerBytes = java.io.ByteArrayOutputStream()
+            var prev = 0
+            var matched = 0
+            while (true) {
+                val b = rawIn.read()
+                if (b == -1) break
+                headerBytes.write(b)
+                matched = when {
+                    matched == 0 && b == '\r'.code -> 1
+                    matched == 1 && b == '\n'.code -> 2
+                    matched == 2 && b == '\r'.code -> 3
+                    matched == 3 && b == '\n'.code -> 4
+                    else -> if (b == '\r'.code) 1 else 0
+                }
+                if (matched == 4) break
+                prev = b
+            }
+            val _ignorePrev = prev
+            val headerLines = headerBytes.toString("UTF-8").split("\r\n").filter { it.isNotEmpty() }
+            if (headerLines.isEmpty()) return
+            val parts = headerLines.first().split(" ")
+            if (parts.size < 2) return
+            var method = parts[0]
+            val rawPath = parts[1].removePrefix("/").removeSuffix(".json")
+
+            var contentLength = 0
+            for (line in headerLines.drop(1)) {
+                if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                    contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                } else if (line.startsWith("X-HTTP-Method-Override:", ignoreCase = true)) {
+                    method = line.substringAfter(":").trim().uppercase()
+                }
+            }
+
+            val body = if (contentLength > 0) {
+                val buf = ByteArray(contentLength)
+                var read = 0
+                while (read < contentLength) {
+                    val n = rawIn.read(buf, read, contentLength - read)
+                    if (n <= 0) break
+                    read += n
+                }
+                String(buf, 0, read, Charsets.UTF_8)
+            } else ""
+
+            val segments = rawPath.split("/").filter { it.isNotBlank() }
+
+            synchronized(dbRoot) {
+                when (method) {
+                    "GET" -> {
+                        val node = navigateGet(dbRoot, segments)
+                        respond(s, 200, node?.toString() ?: "null")
+                    }
+                    "PUT" -> {
+                        val el = JsonParser.parseString(body)
+                        if (hasForbiddenFirebaseDotKey(el)) {
+                            respond(s, 400, """{"error":"Invalid key containing '.'"}""")
+                        } else {
+                            navigatePut(dbRoot, segments, el)
+                            respond(s, 200, body)
+                        }
+                    }
+                    "PATCH" -> {
+                        val el = JsonParser.parseString(body).asJsonObject
+                        if (hasForbiddenFirebaseDotKey(el)) {
+                            respond(s, 400, """{"error":"Invalid key containing '.'"}""")
+                        } else {
+                            navigatePatch(dbRoot, segments, el)
+                            respond(s, 200, body)
+                        }
+                    }
+                    "DELETE" -> {
+                        navigateDelete(dbRoot, segments)
+                        respond(s, 200, "null")
+                    }
+                    else -> respond(s, 405, """{"error":"method_not_allowed"}""")
+                }
+            }
+        }
+    }
+
+    private fun hasForbiddenFirebaseDotKey(el: JsonElement): Boolean {
+        if (el.isJsonObject) {
+            for ((k, v) in el.asJsonObject.entrySet()) {
+                if (k.contains('.')) return true
+                if (hasForbiddenFirebaseDotKey(v)) return true
+            }
+        } else if (el.isJsonArray) {
+            for (item in el.asJsonArray) {
+                if (hasForbiddenFirebaseDotKey(item)) return true
+            }
+        }
+        return false
+    }
+
+    private fun navigateGet(root: JsonObject, path: List<String>): JsonElement? {
+        var cur: JsonElement = root
+        for (seg in path) {
+            if (!cur.isJsonObject || !cur.asJsonObject.has(seg)) return null
+            cur = cur.asJsonObject.get(seg)
+        }
+        return cur
+    }
+
+    private fun navigatePut(root: JsonObject, path: List<String>, value: JsonElement) {
+        if (path.isEmpty()) return
+        var cur = root
+        for (i in 0 until path.lastIndex) {
+            val seg = path[i]
+            if (!cur.has(seg) || !cur.get(seg).isJsonObject) {
+                cur.add(seg, JsonObject())
+            }
+            cur = cur.getAsJsonObject(seg)
+        }
+        cur.add(path.last(), value)
+    }
+
+    private fun navigatePatch(root: JsonObject, path: List<String>, patch: JsonObject) {
+        var cur = root
+        for (seg in path) {
+            if (!cur.has(seg) || !cur.get(seg).isJsonObject) {
+                cur.add(seg, JsonObject())
+            }
+            cur = cur.getAsJsonObject(seg)
+        }
+        for ((k, v) in patch.entrySet()) {
+            cur.add(k, v)
+        }
+    }
+
+    private fun navigateDelete(root: JsonObject, path: List<String>) {
+        if (path.isEmpty()) return
+        var cur = root
+        for (i in 0 until path.lastIndex) {
+            val seg = path[i]
+            if (!cur.has(seg) || !cur.get(seg).isJsonObject) return
+            cur = cur.getAsJsonObject(seg)
+        }
+        cur.remove(path.last())
+    }
+
+    private fun respond(socket: java.net.Socket, status: Int, json: String) {
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        val header = "HTTP/1.1 $status OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        val out = socket.getOutputStream()
+        out.write(header.toByteArray(Charsets.UTF_8))
+        out.write(bytes)
+        out.flush()
+    }
+
+    @Test
+    fun testEndToEnd_LockUnlock_ZeroRace_AppRules_LiveText_ExtendTime() {
+        val baseUrl = "http://127.0.0.1:$serverPort"
+        val familyCode = "CRAY99"
+        val childId = "child-emma"
+        val deviceId = "tablet-1"
+
+        // 1. Admin creates family settings & child with App Rules (dot-keys!) & Pink Chicks default
+        val settingsRes = engine.putSettings(baseUrl, familyCode, FamilySettings(familyCode, parentPin = "5678"))
+        assertTrue("Settings PUT failed: ${settingsRes.error}", settingsRes.ok)
+
+        val initialChild = ChildProfile(
+            id = childId,
+            name = "Emma",
+            dailyLimitMinutes = 60,
+            mockingStyle = MockingStyle.TONGUE_OUT,
+            lockWallpaper = LockWallpaper.PINK_CHICKS,
+            mockingMessage = "Haha! Time's up!",
+            blockedPackages = listOf("com.zhiliaoapp.musically"),
+            allowedPackages = listOf("com.duolingo"),
+            perAppLimitsMinutes = mapOf("com.google.android.youtube" to 20),
+            bedtimeEnabled = false
+        )
+        val childRes = engine.putChild(baseUrl, familyCode, initialChild)
+        assertTrue("Child PUT with dot-keys failed: ${childRes.error}", childRes.ok)
+
+        // 2. Child registers its tablet via PATCH heartbeat
+        val heartbeat1 = ManagedDevice(
+            deviceId = deviceId,
+            deviceName = "Emma Tablet 1",
+            manufacturer = "Samsung",
+            model = "Tab A9",
+            batteryPercent = 85,
+            remoteForceLock = false
+        )
+        assertTrue(engine.patchDeviceHeartbeatFromChild(baseUrl, familyCode, heartbeat1).ok)
+
+        // 3. Admin taps LOCK NOW (remoteForceLock = true) AND sets Dedicated Tablet Mode (faceRecognitionRequired = false)
+        assertTrue(
+            engine.patchDeviceAdminFlags(
+                baseUrl = baseUrl,
+                familyCode = familyCode,
+                deviceId = deviceId,
+                remoteForceLock = true,
+                iconHidden = true,
+                faceRecognitionRequired = false,
+                assignedChildId = childId,
+                assignedChildName = "Emma"
+            ).ok
+        )
+
+        // 4. Child sends a concurrent heartbeat with stale remoteForceLock = false (MUST NOT overwrite Admin's lock!)
+        val staleHeartbeat = heartbeat1.copy(batteryPercent = 84, remoteForceLock = false, iconHidden = false)
+        assertTrue(engine.patchDeviceHeartbeatFromChild(baseUrl, familyCode, staleHeartbeat).ok)
+
+        // 5. Admin updates Lock Screen Text live & locks child; Child simultaneously patches screen time usage!
+        assertTrue(
+            engine.putChild(
+                baseUrl,
+                familyCode,
+                initialChild.copy(forceLocked = true, mockingMessage = "Dinner time! Come eat!")
+            ).ok
+        )
+        assertTrue(
+            engine.patchChildUsage(
+                baseUrl = baseUrl,
+                familyCode = familyCode,
+                childId = childId,
+                usedSecondsToday = 2700L, // 45 mins used -> 15 mins left!
+                perAppUsedSecondsToday = mapOf("com.google.android.youtube" to 1200L),
+                topAppsSecondsToday = mapOf("com.google.android.youtube" to 1200L),
+                dailyHistoryMinutes = mapOf(LocalDate.now().toString() to 45),
+                lastUpdatedDate = LocalDate.now().toString()
+            ).ok
+        )
+
+        // 6. Poll via CloudRestSyncEngine and verify EVERYTHING survived cleanly!
+        val latch = CountDownLatch(1)
+        var fetchedSettings: FamilySettings? = null
+        var fetchedChildren: List<ChildProfile> = emptyList()
+        var fetchedDevices: List<ManagedDevice> = emptyList()
+
+        engine.startPolling(
+            baseUrlProvider = { baseUrl },
+            familyCodeProvider = { familyCode },
+            onStatusChanged = { _, _ -> },
+            onStateFetched = { s, c, d, _ ->
+                fetchedSettings = s
+                fetchedChildren = c
+                fetchedDevices = d
+                latch.countDown()
+            }
+        )
+        assertTrue("Timed out polling mock RTDB", latch.await(5, TimeUnit.SECONDS))
+        engine.stop()
+
+        assertEquals("5678", fetchedSettings?.parentPin)
+        assertEquals(1, fetchedDevices.size)
+        val dev = fetchedDevices.first()
+        assertEquals("Emma Tablet 1", dev.deviceName)
+        assertEquals(84, dev.batteryPercent)
+        assertTrue("Admin remoteForceLock MUST stay true after child heartbeat!", dev.remoteForceLock)
+        assertTrue("Admin iconHidden MUST stay true after child heartbeat!", dev.iconHidden)
+        assertFalse("Dedicated tablet mode (faceRecognitionRequired=false) MUST stay false!", dev.faceRecognitionRequired)
+        assertEquals(childId, dev.assignedChildId)
+
+        assertEquals(1, fetchedChildren.size)
+        val child = fetchedChildren.first()
+        assertEquals("Dinner time! Come eat!", child.mockingMessage)
+        assertTrue("Admin forceLocked MUST stay true after child usage PATCH!", child.forceLocked)
+        assertEquals(LockWallpaper.PINK_CHICKS, child.lockWallpaper)
+        assertEquals(2700L, child.usedSecondsToday)
+        assertEquals(15L, child.remainingSeconds() / 60L) // 15-min warning mark!
+        assertEquals(20, child.perAppLimitsMinutes["com.google.android.youtube"])
+        assertTrue("YouTube 20m limit should be reached", child.isAppOverLimit("com.google.android.youtube"))
+        assertTrue(child.blockedPackages.contains("com.zhiliaoapp.musically"))
+        assertTrue(child.allowedPackages.contains("com.duolingo"))
+
+        // 7. Admin taps UNLOCK ALL & Extend +10 min -> verify unlocked!
+        assertTrue(
+            engine.patchDeviceAdminFlags(
+                baseUrl, familyCode, deviceId,
+                remoteForceLock = false,
+                iconHidden = true,
+                faceRecognitionRequired = false,
+                assignedChildId = childId,
+                assignedChildName = "Emma"
+            ).ok
+        )
+        val extendedChild = child.copy(forceLocked = false, bonusMinutesToday = 10)
+        assertTrue(engine.putChild(baseUrl, familyCode, extendedChild).ok)
+        assertFalse(extendedChild.shouldLockNow())
+        assertEquals(70 * 60L, extendedChild.totalAllowedSeconds())
+    }
+
+    @Test
+    fun testBedtimeAndLockReasons() {
+        val child = ChildProfile(
+            name = "Emma",
+            dailyLimitMinutes = 60,
+            usedSecondsToday = 1800L,
+            bedtimeEnabled = true,
+            bedtimeStartHour = 21,
+            bedtimeEndHour = 7
+        )
+        assertTrue(child.isBedtimeNow(LocalTime.of(21, 0)))
+        assertTrue(child.isBedtimeNow(LocalTime.of(22, 30)))
+        assertTrue(child.isBedtimeNow(LocalTime.of(6, 59)))
+        assertFalse(child.isBedtimeNow(LocalTime.of(7, 0)))
+        assertFalse(child.isBedtimeNow(LocalTime.of(14, 0)))
+
+        val timeUpChild = child.copy(usedSecondsToday = 3600L, bedtimeEnabled = false)
+        assertEquals(LockReason.TIME_UP, timeUpChild.currentLockReason())
+        assertTrue(timeUpChild.shouldLockNow())
+
+        // Extending by 1 minute unlocks immediately
+        val extended1m = timeUpChild.copy(bonusMinutesToday = 1)
+        assertFalse(extended1m.shouldLockNow())
+        assertEquals(60L, extended1m.remainingSeconds())
+
+        // Math Quiz Reward: claimable once per day, disabled after claiming today
+        assertTrue(timeUpChild.canClaimMathRewardToday())
+        val claimedToday = timeUpChild.copy(
+            bonusMinutesToday = timeUpChild.mathRewardMinutes,
+            mathRewardClaimedDate = LocalDate.now().toString()
+        )
+        assertFalse(claimedToday.canClaimMathRewardToday())
+        assertFalse(claimedToday.shouldLockNow())
+    }
+
+    @Test
+    fun testAnswerMatcher_Vocab_Synonyms_Phrases_ShortSentences() {
+        // Exact MCQ & numbers
+        assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("b", "B"))
+        assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("23", "23"))
+        assertFalse(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("24", "23"))
+
+        // Myanmar Unicode text preservation & matching
+        assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("မင်္ဂလာပါ", "မင်္ဂလာပါ"))
+        assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("ထမင်းစားမယ်", "ထမင်းစားမယ်"))
+        assertFalse(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("ရေသောက်မယ်", "ထမင်းစားမယ်"))
+
+        // Vocabulary with minor spelling typo
+        assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("photosinthesis", "photosynthesis"))
+        assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("beautifull", "beautiful"))
+
+        // Built-in synonym match & parent '/' alternatives
+        assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("joyful", "happy"))
+        assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("large", "big"))
+        assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("glad", "happy / glad"))
+
+        // Short sentence with similar meaning (ignores filler words + uses stems/synonyms)
+        assertTrue(
+            com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect(
+                "sun give light and warm",
+                "The sun gives us light and heat"
+            )
+        )
+        assertTrue(
+            com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect(
+                "plants make food using sunlight",
+                "Plants create food with sunlight"
+            )
+        )
+
+        // Clearly wrong answer rejected
+        assertFalse(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("elephant", "photosynthesis"))
+        assertFalse(
+            com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect(
+                "cats like sleeping",
+                "The sun gives us light and heat"
+            )
+        )
+    }
+}

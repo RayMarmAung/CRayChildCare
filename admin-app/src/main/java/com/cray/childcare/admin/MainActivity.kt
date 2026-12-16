@@ -11,6 +11,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,6 +31,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -45,6 +47,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Message
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Visibility
@@ -86,12 +89,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.cray.childcare.shared.data.FamilyRepository
 import com.cray.childcare.shared.face.FaceEnrollmentScreen
+import com.cray.childcare.shared.model.ActivityEventType
 import com.cray.childcare.shared.model.ActivityLog
 import com.cray.childcare.shared.model.ChildProfile
 import com.cray.childcare.shared.model.FamilySettings
@@ -99,9 +104,14 @@ import com.cray.childcare.shared.model.InstalledAppInfo
 import com.cray.childcare.shared.model.LockWallpaper
 import com.cray.childcare.shared.model.ManagedDevice
 import com.cray.childcare.shared.model.MockingStyle
+import com.cray.childcare.shared.model.ReviewSheet
+import com.cray.childcare.shared.model.RewardMode
+import com.cray.childcare.shared.model.VoiceAnnouncement
 import com.cray.childcare.shared.ui.CRayTheme
 import com.cray.childcare.shared.ui.MockingFaceCanvas
 import com.cray.childcare.shared.ui.MockingSoundPlayer
+import com.cray.childcare.shared.ui.PdfSheetHelper
+import com.cray.childcare.shared.ui.VoiceRecorderHelper
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -138,14 +148,17 @@ private fun AdminAppRoot() {
     val logs by repository.logs.collectAsState()
     val settings by repository.settings.collectAsState()
     val cloudRestConnected by repository.cloudRestConnected.collectAsState()
+    val syncStatusMessage by repository.syncStatusMessage.collectAsState()
 
     var familyCode by remember { mutableStateOf(repository.getSavedFamilyCode()) }
+    var wifiOnlyMode by remember { mutableStateOf(repository.isWifiOnlyMode()) }
     var currentTab by remember { mutableStateOf(AdminTab.CHILDREN) }
     var editingChild by remember { mutableStateOf<ChildProfile?>(null) }
     var enrollingChild by remember { mutableStateOf<ChildProfile?>(null) }
     var managingAppsChild by remember { mutableStateOf<ChildProfile?>(null) }
     var messagingChild by remember { mutableStateOf<ChildProfile?>(null) }
     var extendingChild by remember { mutableStateOf<ChildProfile?>(null) }
+    var callingChild by remember { mutableStateOf<ChildProfile?>(null) }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -197,12 +210,20 @@ private fun AdminAppRoot() {
             TopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = Color.White)
-                        Spacer(Modifier.width(8.dp))
+                        Image(
+                            painter = painterResource(com.cray.childcare.shared.R.drawable.cray_logo),
+                            contentDescription = "CRay Logo",
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                        )
+                        Spacer(Modifier.width(10.dp))
                         Column {
                             Text("CRayAdmin", color = Color.White, fontWeight = FontWeight.Bold)
                             Text(
                                 text = when {
+                                    wifiOnlyMode ->
+                                        "Family: $familyCode • Wi-Fi Only (${wifiIp.ifBlank { "Ready" }})"
                                     repository.isCloudAvailable || cloudRestConnected ->
                                         "Family: $familyCode • Cloud Sync (4G/5G & Wi-Fi)"
                                     else ->
@@ -322,6 +343,7 @@ private fun AdminAppRoot() {
                 when (currentTab) {
                 AdminTab.CHILDREN -> ChildrenTab(
                     children = children,
+                    devices = devices,
                     onExtendTime = { extendingChild = it },
                     onToggleLock = { child ->
                         scope.launch {
@@ -331,6 +353,7 @@ private fun AdminAppRoot() {
                     onEdit = { editingChild = it },
                     onManageBlockedApps = { managingAppsChild = it },
                     onSendLockMessage = { messagingChild = it },
+                    onVoiceCall = { callingChild = it },
                     onEnrollFace = { child ->
                         val granted = ContextCompat.checkSelfPermission(
                             context,
@@ -348,6 +371,7 @@ private fun AdminAppRoot() {
                     devices = devices,
                     children = children,
                     familyCode = familyCode,
+                    syncStatus = syncStatusMessage,
                     onToggleRemoteLock = { device ->
                         scope.launch {
                             repository.setDeviceRemoteForceLock(device, !device.remoteForceLock)
@@ -381,6 +405,12 @@ private fun AdminAppRoot() {
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
+                    },
+                    onDeleteDevice = { device ->
+                        scope.launch {
+                            repository.deleteDevice(device.deviceId)
+                            Toast.makeText(context, "Removed ${device.deviceName}", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 )
 
@@ -393,13 +423,26 @@ private fun AdminAppRoot() {
                 AdminTab.SETTINGS -> SettingsTab(
                     settings = settings.copy(familyCode = familyCode),
                     isCloudAvailable = repository.isCloudAvailable || cloudRestConnected,
+                    wifiOnlyMode = wifiOnlyMode,
                     wifiIp = wifiIp,
                     savedCloudUrl = repository.getSavedCloudSyncUrl(),
+                    onToggleWifiOnlyMode = { enabled ->
+                        wifiOnlyMode = enabled
+                        repository.setWifiOnlyMode(enabled)
+                        repository.startListening(familyCode)
+                        Toast.makeText(
+                            context,
+                            if (enabled) "Wi-Fi Only Mode enabled (no cloud needed!)"
+                            else "Cloud + Wi-Fi Mode enabled",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
                     onSaveCloudUrl = { url ->
+                        wifiOnlyMode = false
+                        repository.setWifiOnlyMode(false)
                         repository.saveCloudSyncUrl(url)
                         repository.startListening(familyCode)
                         scope.launch {
-                            // Push current family data to the new cloud DB immediately
                             repository.saveSettings(settings.copy(familyCode = familyCode))
                             children.forEach { repository.saveChild(it) }
                         }
@@ -521,6 +564,38 @@ private fun AdminAppRoot() {
             }
         )
     }
+
+    callingChild?.let { child ->
+        VoiceCallDialog(
+            child = child,
+            onDismiss = { callingChild = null },
+            onSendVoice = { announcement ->
+                scope.launch {
+                    repository.saveChild(child.copy(latestVoiceAnnouncement = announcement))
+                    repository.logActivity(
+                        ActivityLog(
+                            childId = child.id,
+                            childName = child.name,
+                            deviceId = repository.getOrCreateDeviceId(),
+                            deviceName = "Parent Admin",
+                            eventType = ActivityEventType.VOICE_CALL_SENT,
+                            message = if (announcement.audioPcmGzipBase64.isNotBlank()) {
+                                "Sent real voice call to ${child.name}"
+                            } else {
+                                "Spoke to ${child.name}: \"${announcement.textMessage}\""
+                            }
+                        )
+                    )
+                    Toast.makeText(
+                        context,
+                        "Voice sent to ${child.name}'s tablet!",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    callingChild = null
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -609,11 +684,13 @@ private fun OnboardingScreen(
 @Composable
 private fun ChildrenTab(
     children: List<ChildProfile>,
+    devices: List<ManagedDevice>,
     onExtendTime: (ChildProfile) -> Unit,
     onToggleLock: (ChildProfile) -> Unit,
     onEdit: (ChildProfile) -> Unit,
     onManageBlockedApps: (ChildProfile) -> Unit,
     onSendLockMessage: (ChildProfile) -> Unit,
+    onVoiceCall: (ChildProfile) -> Unit,
     onEnrollFace: (ChildProfile) -> Unit
 ) {
     if (children.isEmpty()) {
@@ -701,6 +778,39 @@ private fun ChildrenTab(
                         color = if (locked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                     )
 
+                    // Live "Active Apps" Badge for this child (shows ALL running apps: split-screen, PiP, game + YouTube!)
+                    val activeDevice = devices.firstOrNull {
+                        it.isOnline() &&
+                            (it.activeRunningApps.isNotEmpty() || it.currentForegroundApp.isNotBlank()) &&
+                            (it.activeChildId == child.id || it.assignedChildId == child.id || children.size == 1)
+                    }
+                    if (activeDevice != null) {
+                        val appList = activeDevice.activeRunningApps
+                            .ifEmpty { listOfNotNull(activeDevice.currentForegroundApp.ifBlank { null }) }
+                        val shortNames = appList.map { it.substringBefore(" (") }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFFE8F5E9))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "📱 Active Apps (${shortNames.size}) on ${activeDevice.deviceName}:",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF1B5E20)
+                            )
+                            Text(
+                                text = shortNames.joinToString("  •  "),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF2E7D32)
+                            )
+                        }
+                    }
+
                     Text(
                         text = if (child.faceEmbeddings.isEmpty()) {
                             "Face not enrolled yet — tap Face to enroll"
@@ -753,23 +863,32 @@ private fun ChildrenTab(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         OutlinedButton(
                             onClick = { onManageBlockedApps(child) },
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Default.Block, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Apps (${child.blockedPackages.size + child.perAppLimitsMinutes.size})")
+                            Spacer(Modifier.width(3.dp))
+                            Text("Apps", style = MaterialTheme.typography.labelMedium)
                         }
                         OutlinedButton(
                             onClick = { onSendLockMessage(child) },
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Default.Message, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Lock Text")
+                            Spacer(Modifier.width(3.dp))
+                            Text("Text", style = MaterialTheme.typography.labelMedium)
+                        }
+                        Button(
+                            onClick = { onVoiceCall(child) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE91E63)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("Call", style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
@@ -783,10 +902,13 @@ private fun DevicesTab(
     devices: List<ManagedDevice>,
     children: List<ChildProfile>,
     familyCode: String,
+    syncStatus: String,
     onToggleRemoteLock: (ManagedDevice) -> Unit,
     onToggleIconHidden: (ManagedDevice) -> Unit,
-    onUpdateDeviceMode: (ManagedDevice, Boolean, ChildProfile?) -> Unit
+    onUpdateDeviceMode: (ManagedDevice, Boolean, ChildProfile?) -> Unit,
+    onDeleteDevice: (ManagedDevice) -> Unit
 ) {
+    var deviceToDelete by remember { mutableStateOf<ManagedDevice?>(null) }
     if (devices.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -795,9 +917,16 @@ private fun DevicesTab(
                 Text("No Child Devices Linked Yet", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "Install CRayChild APK on your phones & tablets and enter Family Code: $familyCode",
+                    "Install System Guard (CRayChild) on her tablets/phones, enter Family Code: $familyCode, and tap Link Device.",
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "Sync Status: $syncStatus",
+                    textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
                 )
             }
         }
@@ -825,23 +954,61 @@ private fun DevicesTab(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (online) Color(0xFF2E7D32) else Color(0xFF757575))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                if (online) "ONLINE" else "OFFLINE",
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (online) Color(0xFF2E7D32) else Color(0xFF757575))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    if (online) "ONLINE" else "OFFLINE",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            IconButton(onClick = { deviceToDelete = device }) {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = "Remove Device",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
                         }
                     }
 
+                    val runningApps = device.activeRunningApps
+                        .ifEmpty { listOfNotNull(device.currentForegroundApp.ifBlank { null }) }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (online && runningApps.isNotEmpty()) Color(0xFFE3F2FD) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = if (runningApps.isNotEmpty()) {
+                                "📱 Running Apps (${runningApps.size}):"
+                            } else {
+                                "📱 Running Apps: Idle / Home Screen"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (online && runningApps.isNotEmpty()) Color(0xFF0D47A1) else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        runningApps.forEach { appLabel ->
+                            Text(
+                                text = "• $appLabel",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = Color(0xFF1565C0)
+                            )
+                        }
+                    }
                     Text(
-                        text = "Active child: ${device.activeChildName ?: "None"} • App: ${device.currentForegroundApp.ifBlank { "—" }}",
+                        text = "Active child: ${device.activeChildName ?: device.assignedChildName ?: "None"}",
                         style = MaterialTheme.typography.bodySmall
                     )
 
@@ -937,6 +1104,28 @@ private fun DevicesTab(
                 }
             }
         }
+    }
+
+    deviceToDelete?.let { dev ->
+        AlertDialog(
+            onDismissRequest = { deviceToDelete = null },
+            title = { Text("Remove Device?") },
+            text = { Text("Remove '${dev.deviceName}' from your linked devices list?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteDevice(dev)
+                        deviceToDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Remove")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deviceToDelete = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 
@@ -1156,8 +1345,10 @@ private fun ActivityAndReportsTab(
 private fun SettingsTab(
     settings: FamilySettings,
     isCloudAvailable: Boolean,
+    wifiOnlyMode: Boolean,
     wifiIp: String,
     savedCloudUrl: String,
+    onToggleWifiOnlyMode: (Boolean) -> Unit,
     onSaveCloudUrl: (String) -> Unit,
     onSaveSettings: (FamilySettings) -> Unit,
     onCopyCode: () -> Unit
@@ -1206,32 +1397,51 @@ private fun SettingsTab(
             }
         }
 
-        // Mobile Data / Anywhere Internet Cloud Sync Card
+        // Sync Mode Card: Wi-Fi Only Mode vs Cloud Sync
         Card(elevation = CardDefaults.cardElevation(2.dp)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    "Mobile Data / Internet Cloud Sync",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    "Paste a free Firebase Realtime Database URL (from console.firebase.google.com -> Realtime Database) here AND in CRayChild to control devices anywhere over 4G/5G mobile data!",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                OutlinedTextField(
-                    value = cloudUrl,
-                    onValueChange = { cloudUrl = it.trim() },
-                    label = { Text("Firebase Realtime DB URL") },
-                    placeholder = { Text("https://your-project-default-rtdb.firebaseio.com") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Button(
-                    onClick = { onSaveCloudUrl(cloudUrl) },
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Save & Activate Mobile Data Sync")
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Wi-Fi Only Mode",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (wifiOnlyMode) {
+                                "ON — Fast local Home Wi-Fi sync (Host IP: ${wifiIp.ifBlank { "Connect to Wi-Fi" }}). No internet or cloud account needed."
+                            } else {
+                                "OFF — Uses Cloud Sync URL for 4G/5G Mobile Data + Home Wi-Fi."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = wifiOnlyMode,
+                        onCheckedChange = onToggleWifiOnlyMode
+                    )
+                }
+
+                if (!wifiOnlyMode) {
+                    OutlinedTextField(
+                        value = cloudUrl,
+                        onValueChange = { cloudUrl = it.trim() },
+                        label = { Text("Cloud Sync URL (Firebase / Worker)") },
+                        placeholder = { Text("https://your-project-default-rtdb.firebaseio.com") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = { onSaveCloudUrl(cloudUrl) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Save & Activate Cloud Sync")
+                    }
                 }
             }
         }
@@ -1289,6 +1499,7 @@ private fun EditChildDialog(
     onSave: (ChildProfile) -> Unit,
     onDelete: (() -> Unit)?
 ) {
+    val context = LocalContext.current
     var name by remember { mutableStateOf(initial.name) }
     var dailyLimit by remember { mutableIntStateOf(initial.dailyLimitMinutes) }
     var bedtimeEnabled by remember { mutableStateOf(initial.bedtimeEnabled) }
@@ -1300,6 +1511,30 @@ private fun EditChildDialog(
     var soundEnabled by remember { mutableStateOf(initial.soundEnabled) }
     var warningMinutes by remember { mutableIntStateOf(initial.warningMinutesBeforeLock) }
     var cameraCoverLock by remember { mutableStateOf(initial.cameraCoverLockEnabled) }
+    var breakEnabled by remember { mutableStateOf(initial.breakEnabled) }
+    var breakAfterMinutes by remember { mutableIntStateOf(initial.breakAfterMinutes) }
+    var breakDurationMinutes by remember { mutableIntStateOf(initial.breakDurationMinutes) }
+    var breakMessage by remember { mutableStateOf(initial.breakMessage) }
+    var mathRewardEnabled by remember { mutableStateOf(initial.mathRewardEnabled) }
+    var mathRewardMinutes by remember { mutableIntStateOf(initial.mathRewardMinutes) }
+    var rewardMode by remember { mutableStateOf(initial.rewardMode) }
+    var sheetTitle by remember { mutableStateOf(initial.reviewSheet?.title ?: "Class Review Sheet") }
+    var sheetAnswerKeyText by remember { mutableStateOf(initial.reviewSheet?.answerKey?.joinToString(", ") ?: "") }
+    var sheetBase64 by remember { mutableStateOf(initial.reviewSheet?.pageImageBase64 ?: "") }
+
+    val pdfPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val rendered = PdfSheetHelper.renderPdfFirstPageToBase64(context, uri)
+            if (rendered != null) {
+                sheetBase64 = rendered
+                Toast.makeText(context, "PDF Review Sheet loaded!", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Could not read PDF file", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1348,40 +1583,54 @@ private fun EditChildDialog(
                     )
                 }
 
-                Text("Mocking Face Style", fontWeight = FontWeight.SemiBold)
+                Text("Mocking Face Style: ${mockingStyle.displayName}", fontWeight = FontWeight.SemiBold)
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    MockingFaceCanvas(style = mockingStyle, size = 120.dp)
+                    MockingFaceCanvas(style = mockingStyle, size = 128.dp)
                 }
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     MockingStyle.entries.forEach { style ->
                         val selected = style == mockingStyle
-                        Box(
+                        Column(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                    else Color.Transparent
+                                )
                                 .border(
                                     width = if (selected) 2.dp else 1.dp,
                                     color = if (selected) MaterialTheme.colorScheme.primary else Color.LightGray,
                                     shape = RoundedCornerShape(10.dp)
                                 )
                                 .clickable { mockingStyle = style }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(style.emoji, style = MaterialTheme.typography.titleLarge)
+                            Text(
+                                style.displayName.substringBefore(" "),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
+                            )
                         }
                     }
                 }
 
                 Text("Lock Screen Wallpaper: ${lockWallpaper.displayName}", fontWeight = FontWeight.SemiBold)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     LockWallpaper.entries.forEach { wp ->
                         val selected = wp == lockWallpaper
-                        Box(
+                        Column(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(Color(wp.previewColorHex))
@@ -1391,9 +1640,16 @@ private fun EditChildDialog(
                                     shape = RoundedCornerShape(10.dp)
                                 )
                                 .clickable { lockWallpaper = wp }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(wp.emoji, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                wp.displayName.substringBefore(" "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (wp == LockWallpaper.NIGHT_GALAXY) Color.White else Color(0xFF212121),
+                                maxLines = 1
+                            )
                         }
                     }
                 }
@@ -1435,6 +1691,122 @@ private fun EditChildDialog(
                     Switch(checked = cameraCoverLock, onCheckedChange = { cameraCoverLock = it })
                 }
 
+                // Healthy Short Break Settings
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Healthy Short Break", fontWeight = FontWeight.Bold)
+                    Switch(checked = breakEnabled, onCheckedChange = { breakEnabled = it })
+                }
+                if (breakEnabled) {
+                    Text("Take break after: $breakAfterMinutes min of use", fontWeight = FontWeight.SemiBold)
+                    Slider(
+                        value = breakAfterMinutes.toFloat(),
+                        onValueChange = { breakAfterMinutes = ((it.toInt() / 5) * 5).coerceIn(15, 120) },
+                        valueRange = 15f..120f
+                    )
+                    Text("Break duration: $breakDurationMinutes min (5–30m)", fontWeight = FontWeight.SemiBold)
+                    Slider(
+                        value = breakDurationMinutes.toFloat(),
+                        onValueChange = { breakDurationMinutes = it.toInt().coerceIn(5, 30) },
+                        valueRange = 5f..30f
+                    )
+                    OutlinedTextField(
+                        value = breakMessage,
+                        onValueChange = { breakMessage = it },
+                        label = { Text("Break Message") },
+                        minLines = 2,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    val breakPresets = listOf(
+                        "Exercise 5 min before continuing! 🤸",
+                        "Drink a glass of water & rest your eyes! 💧👀",
+                        "Stretch your legs & look outside! 🌳"
+                    )
+                    breakPresets.forEach { preset ->
+                        OutlinedButton(
+                            onClick = { breakMessage = preset },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(preset, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+
+                // Reward Settings (1x/day bonus on Time's Up: Math Quiz OR PDF Class Review Sheet!)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("🧮 Time's Up Reward (1x/day)", fontWeight = FontWeight.Bold)
+                    Switch(checked = mathRewardEnabled, onCheckedChange = { mathRewardEnabled = it })
+                }
+                if (mathRewardEnabled) {
+                    Text(
+                        "Correct answer bonus: +$mathRewardMinutes min (5–30m)",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Slider(
+                        value = mathRewardMinutes.toFloat(),
+                        onValueChange = { mathRewardMinutes = it.toInt().coerceIn(5, 30) },
+                        valueRange = 5f..30f
+                    )
+
+                    Text("Reward Type:", fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        RewardMode.entries.forEach { mode ->
+                            val selected = mode == rewardMode
+                            OutlinedButton(
+                                onClick = { rewardMode = mode },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    when (mode) {
+                                        RewardMode.MATH_QUIZ -> if (selected) "✓ Math" else "Math"
+                                        RewardMode.REVIEW_SHEET -> if (selected) "✓ PDF" else "PDF"
+                                        RewardMode.BOTH -> if (selected) "✓ Both" else "Both"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+
+                    if (rewardMode == RewardMode.REVIEW_SHEET || rewardMode == RewardMode.BOTH) {
+                        OutlinedTextField(
+                            value = sheetTitle,
+                            onValueChange = { sheetTitle = it },
+                            label = { Text("Class Review Sheet Title") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Button(
+                            onClick = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                if (sheetBase64.isNotBlank()) "📄 PDF Loaded ✓ (Tap to Change)"
+                                else "📄 Pick Class Review Sheet (PDF)"
+                            )
+                        }
+                        OutlinedTextField(
+                            value = sheetAnswerKeyText,
+                            onValueChange = { sheetAnswerKeyText = it },
+                            label = { Text("Answer Key (comma or newline separated; use / for synonyms)") },
+                            placeholder = { Text("e.g. happy/glad, photosynthesis, sun gives light and heat") },
+                            minLines = 2,
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
                 if (onDelete != null) {
                     TextButton(
                         onClick = onDelete,
@@ -1463,7 +1835,27 @@ private fun EditChildDialog(
                                 mockingMessage = mockingMessage.ifBlank { "Haha! Time's up! Go play outside!" },
                                 soundEnabled = soundEnabled,
                                 warningMinutesBeforeLock = warningMinutes.coerceIn(5, 30),
-                                cameraCoverLockEnabled = cameraCoverLock
+                                cameraCoverLockEnabled = cameraCoverLock,
+                                breakEnabled = breakEnabled,
+                                breakAfterMinutes = breakAfterMinutes.coerceIn(15, 120),
+                                breakDurationMinutes = breakDurationMinutes.coerceIn(5, 30),
+                                breakMessage = breakMessage.ifBlank {
+                                    "Break time! Drink a glass of water & exercise 5 min before continuing! 💧🤸"
+                                },
+                                mathRewardEnabled = mathRewardEnabled,
+                                mathRewardMinutes = mathRewardMinutes.coerceIn(5, 30),
+                                rewardMode = rewardMode,
+                                reviewSheet = if (sheetBase64.isNotBlank()) {
+                                    val parsedAnswers = sheetAnswerKeyText
+                                        .split(",", "\n", ";")
+                                        .map { it.trim() }
+                                        .filter { it.isNotBlank() }
+                                    ReviewSheet(
+                                        title = sheetTitle.trim().ifBlank { "Class Review Sheet" },
+                                        pageImageBase64 = sheetBase64,
+                                        answerKey = parsedAnswers
+                                    )
+                                } else initial.reviewSheet
                             )
                         )
                     }
@@ -1479,6 +1871,16 @@ private fun EditChildDialog(
 }
 
 private val POPULAR_APP_PRESETS = listOf(
+    // Study / Online Class / Homework apps (great for Free / Study mode!)
+    InstalledAppInfo("com.microsoft.teams", "Microsoft Teams"),
+    InstalledAppInfo("cn.wps.moffice_eng", "WPS Office"),
+    InstalledAppInfo("us.zoom.videomeetings", "Zoom"),
+    InstalledAppInfo("com.google.android.apps.meetings", "Google Meet"),
+    InstalledAppInfo("com.google.android.apps.classroom", "Google Classroom"),
+    InstalledAppInfo("com.google.android.apps.docs.editors.docs", "Google Docs"),
+    InstalledAppInfo("com.duolingo", "Duolingo"),
+    InstalledAppInfo("org.khankids.android", "Khan Academy Kids"),
+    // Video, Social & Games
     InstalledAppInfo("com.google.android.youtube", "YouTube"),
     InstalledAppInfo("com.zhiliaoapp.musically", "TikTok"),
     InstalledAppInfo("com.ss.android.ugc.trill", "TikTok (Asia)"),
@@ -1541,7 +1943,7 @@ private fun BlockedAppsDialog(
             Column {
                 Text("App Rules — ${child.name}", fontWeight = FontWeight.Bold)
                 Text(
-                    "${blockedSet.size} blocked • ${limitsMap.size} limited • ${allowedSet.size} always allowed",
+                    "${blockedSet.size} blocked • ${limitsMap.size} limited • ${allowedSet.size} Free/Study (no time count)",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1678,7 +2080,7 @@ private fun BlockedAppsDialog(
                                     )
                                 }
 
-                                // Always-Allowed whitelist toggle
+                                // Exclusive Free / Study app toggle (excluded from usage time & break count!)
                                 TextButton(
                                     onClick = {
                                         if (isAllowed) {
@@ -1692,7 +2094,7 @@ private fun BlockedAppsDialog(
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Text(
-                                        if (isAllowed) "Allowed ✓" else "Allow",
+                                        if (isAllowed) "Free/Study ✓" else "Free/Study",
                                         color = if (isAllowed) Color(0xFF2E7D32) else MaterialTheme.colorScheme.onSurfaceVariant,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = if (isAllowed) FontWeight.Bold else FontWeight.Normal
@@ -1856,6 +2258,179 @@ private fun ExtendTimeDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun VoiceCallDialog(
+    child: ChildProfile,
+    onDismiss: () -> Unit,
+    onSendVoice: (VoiceAnnouncement) -> Unit
+) {
+    val context = LocalContext.current
+    val recorder = remember { VoiceRecorderHelper() }
+    var isRecording by remember { mutableStateOf(false) }
+    var recordSeconds by remember { mutableIntStateOf(0) }
+    var textMessage by remember { mutableStateOf("It's dinner time, come on baby!") }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            if (recorder.startRecording()) {
+                isRecording = true
+                recordSeconds = 0
+            }
+        } else {
+            Toast.makeText(context, "Microphone permission needed for real voice call", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(isRecording) {
+        if (isRecording) {
+            while (isRecording && recordSeconds < 15) {
+                kotlinx.coroutines.delay(1000L)
+                recordSeconds++
+            }
+            if (isRecording) {
+                // Auto-send at 15s max
+                isRecording = false
+                val encoded = recorder.stopAndEncodeBase64()
+                if (encoded.isNotBlank()) {
+                    onSendVoice(
+                        VoiceAnnouncement(
+                            senderName = "Mom / Dad",
+                            textMessage = textMessage.trim(),
+                            audioPcmGzipBase64 = encoded,
+                            sampleRate = VoiceRecorderHelper.SAMPLE_RATE
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    val quickCalls = remember {
+        listOf(
+            "It's dinner time, come on baby!",
+            "Come to your study room and do your homework!",
+            "Time to wash up and brush your teeth!",
+            "Come give Mom & Dad a hug!"
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = {
+            recorder.cancel()
+            onDismiss()
+        },
+        title = { Text("🎙️ Call ${child.name} on Tablet", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    "Record your real voice (plays loud & clear over YouTube/games!) OR tap Speak Text below.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                // Big Real Voice Record / Stop & Send Button
+                Button(
+                    onClick = {
+                        if (!isRecording) {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                if (recorder.startRecording()) {
+                                    isRecording = true
+                                    recordSeconds = 0
+                                } else {
+                                    Toast.makeText(context, "Mic busy or unavailable", Toast.LENGTH_SHORT).show()
+                                }
+                            } else {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        } else {
+                            isRecording = false
+                            val encoded = recorder.stopAndEncodeBase64()
+                            if (encoded.isNotBlank()) {
+                                onSendVoice(
+                                    VoiceAnnouncement(
+                                        senderName = "Mom / Dad",
+                                        textMessage = textMessage.trim(),
+                                        audioPcmGzipBase64 = encoded,
+                                        sampleRate = VoiceRecorderHelper.SAMPLE_RATE
+                                    )
+                                )
+                            } else {
+                                Toast.makeText(context, "Recording too short — speak for at least 1 second!", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isRecording) Color(0xFFD32F2F) else Color(0xFFE91E63)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                ) {
+                    Icon(Icons.Default.Mic, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (isRecording) "⏹️ Stop & Send Voice (0:${"%02d".format(recordSeconds)} / 0:15)"
+                        else "🎙️ Record Real Voice",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                OutlinedTextField(
+                    value = textMessage,
+                    onValueChange = { textMessage = it },
+                    label = { Text("Banner Caption / Spoken Text") },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text("Quick Call Presets:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                quickCalls.forEach { preset ->
+                    OutlinedButton(
+                        onClick = { textMessage = preset },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(preset, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (textMessage.isNotBlank()) {
+                        recorder.cancel()
+                        onSendVoice(
+                            VoiceAnnouncement(
+                                senderName = "Mom / Dad",
+                                textMessage = textMessage.trim(),
+                                audioPcmGzipBase64 = ""
+                            )
+                        )
+                    }
+                },
+                enabled = !isRecording
+            ) {
+                Text("🔊 Speak Text")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = {
+                recorder.cancel()
+                onDismiss()
+            }) { Text("Cancel") }
         }
     )
 }

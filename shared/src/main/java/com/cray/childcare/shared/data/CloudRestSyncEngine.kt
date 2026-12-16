@@ -6,7 +6,7 @@ import com.cray.childcare.shared.model.ChildProfile
 import com.cray.childcare.shared.model.FamilySettings
 import com.cray.childcare.shared.model.ManagedDevice
 import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
+import com.google.gson.JsonParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,15 +17,23 @@ import kotlinx.coroutines.launch
 import java.net.HttpURLConnection
 import java.net.URL
 
+data class CloudHttpResult(
+    val ok: Boolean,
+    val code: Int,
+    val body: String? = null,
+    val error: String? = null
+)
+
 /**
- * Zero-rebuild Cloud Sync over 4G/5G Mobile Data & Internet using Firebase Realtime Database REST API
- * (e.g., https://your-project-default-rtdb.firebaseio.com or .firebasedatabase.app).
- * Works anywhere in the world without needing google-services.json baked into the APK!
+ * Zero-rebuild Cloud Sync over 4G/5G Mobile Data & Internet using Firebase Realtime Database REST API.
+ * Safely encodes/decodes dots in package-name map keys (since Firebase RTDB forbids '.' in keys)
+ * and reports clear diagnostic messages for connection or rules errors.
  */
 class CloudRestSyncEngine {
 
     companion object {
         private const val TAG = "CloudRestSync"
+        private const val DOT_TOKEN = "__DOT__"
     }
 
     private val gson = Gson()
@@ -36,19 +44,26 @@ class CloudRestSyncEngine {
     var isConnected: Boolean = false
         private set
 
+    @Volatile
+    var lastStatusMessage: String = ""
+        private set
+
     fun normalizeBaseUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim().trimEnd('/')
         if (trimmed.isBlank()) return ""
-        return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+        val withScheme = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
             trimmed
         } else {
             "https://$trimmed"
         }
+        // Strip accidental trailing /families/... or .json if user pasted a subpath
+        return withScheme.substringBefore("/families").removeSuffix(".json").trimEnd('/')
     }
 
     fun startPolling(
         baseUrlProvider: () -> String,
         familyCodeProvider: () -> String,
+        onStatusChanged: (connected: Boolean, statusMessage: String) -> Unit,
         onStateFetched: (settings: FamilySettings?, children: List<ChildProfile>, devices: List<ManagedDevice>, logs: List<ActivityLog>) -> Unit
     ) {
         stop()
@@ -57,12 +72,18 @@ class CloudRestSyncEngine {
                 val base = normalizeBaseUrl(baseUrlProvider())
                 val code = familyCodeProvider().trim().uppercase()
                 if (base.isNotBlank() && code.isNotBlank()) {
-                    val ok = fetchFamilyTree(base, code, onStateFetched)
-                    isConnected = ok
+                    val res = fetchFamilyTree(base, code, onStateFetched)
+                    isConnected = res.ok
+                    lastStatusMessage = if (res.ok) {
+                        "Cloud Sync Connected (4G/5G & Wi-Fi)"
+                    } else {
+                        res.error ?: "Cloud sync error (HTTP ${res.code})"
+                    }
+                    onStatusChanged(isConnected, lastStatusMessage)
                 } else {
                     isConnected = false
                 }
-                delay(3000L)
+                delay(1500L)
             }
         }
     }
@@ -73,84 +94,203 @@ class CloudRestSyncEngine {
         isConnected = false
     }
 
-    fun putSettings(baseUrl: String, familyCode: String, settings: FamilySettings): Boolean {
+    fun putSettings(baseUrl: String, familyCode: String, settings: FamilySettings): CloudHttpResult {
         val base = normalizeBaseUrl(baseUrl)
-        if (base.isBlank() || familyCode.isBlank()) return false
-        return request("PUT", "$base/families/$familyCode/settings.json", gson.toJson(settings)) != null
+        if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        return request("PUT", "$base/families/$familyCode/settings.json", gson.toJson(settings))
     }
 
-    fun putChild(baseUrl: String, familyCode: String, child: ChildProfile): Boolean {
+    fun putChild(baseUrl: String, familyCode: String, child: ChildProfile): CloudHttpResult {
         val base = normalizeBaseUrl(baseUrl)
-        if (base.isBlank() || familyCode.isBlank()) return false
-        return request("PUT", "$base/families/$familyCode/children/${child.id}.json", gson.toJson(child)) != null
+        if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        val safeChild = encodeChildForRtdb(child)
+        return request("PUT", "$base/families/$familyCode/children/${child.id}.json", gson.toJson(safeChild))
     }
 
-    fun deleteChild(baseUrl: String, familyCode: String, childId: String): Boolean {
+    fun deleteChild(baseUrl: String, familyCode: String, childId: String): CloudHttpResult {
         val base = normalizeBaseUrl(baseUrl)
-        if (base.isBlank() || familyCode.isBlank()) return false
-        return request("DELETE", "$base/families/$familyCode/children/$childId.json", null) != null
+        if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        return request("DELETE", "$base/families/$familyCode/children/$childId.json", null)
     }
 
-    fun putDevice(baseUrl: String, familyCode: String, device: ManagedDevice): Boolean {
+    fun patchChildUsage(
+        baseUrl: String,
+        familyCode: String,
+        childId: String,
+        usedSecondsToday: Long,
+        perAppUsedSecondsToday: Map<String, Long>,
+        topAppsSecondsToday: Map<String, Long>,
+        dailyHistoryMinutes: Map<String, Int>,
+        lastUpdatedDate: String
+    ): CloudHttpResult {
         val base = normalizeBaseUrl(baseUrl)
-        if (base.isBlank() || familyCode.isBlank()) return false
-        return request("PUT", "$base/families/$familyCode/devices/${device.deviceId}.json", gson.toJson(device)) != null
+        if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        val payload = mapOf(
+            "usedSecondsToday" to usedSecondsToday,
+            "perAppUsedSecondsToday" to perAppUsedSecondsToday.mapKeys { it.key.replace(".", DOT_TOKEN) },
+            "topAppsSecondsToday" to topAppsSecondsToday.mapKeys { it.key.replace(".", DOT_TOKEN) },
+            "dailyHistoryMinutes" to dailyHistoryMinutes,
+            "lastUpdatedDate" to lastUpdatedDate
+        )
+        return request("PATCH", "$base/families/$familyCode/children/$childId.json", gson.toJson(payload))
     }
 
-    fun putLog(baseUrl: String, familyCode: String, log: ActivityLog): Boolean {
+    fun patchDeviceHeartbeatFromChild(baseUrl: String, familyCode: String, device: ManagedDevice): CloudHttpResult {
         val base = normalizeBaseUrl(baseUrl)
-        if (base.isBlank() || familyCode.isBlank()) return false
-        return request("PUT", "$base/families/$familyCode/logs/${log.id}.json", gson.toJson(log)) != null
+        if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        // NEVER overwrite Admin-controlled fields (remoteForceLock, iconHidden, faceRecognitionRequired, assignedChildId/Name)!
+        val payload = mapOf(
+            "deviceId" to device.deviceId,
+            "deviceName" to device.deviceName,
+            "manufacturer" to device.manufacturer,
+            "model" to device.model,
+            "lastSeenTimestamp" to device.lastSeenTimestamp,
+            "activeChildId" to device.activeChildId,
+            "activeChildName" to device.activeChildName,
+            "isLocked" to device.isLocked,
+            "currentForegroundApp" to device.currentForegroundApp,
+            "activeRunningApps" to device.activeRunningApps,
+            "batteryPercent" to device.batteryPercent,
+            "cameraMonitoringActive" to device.cameraMonitoringActive,
+            "installedApps" to device.installedApps
+        )
+        return request("PATCH", "$base/families/$familyCode/devices/${device.deviceId}.json", gson.toJson(payload))
+    }
+
+    fun patchDeviceAdminFlags(
+        baseUrl: String,
+        familyCode: String,
+        deviceId: String,
+        remoteForceLock: Boolean,
+        iconHidden: Boolean,
+        faceRecognitionRequired: Boolean,
+        assignedChildId: String?,
+        assignedChildName: String?
+    ): CloudHttpResult {
+        val base = normalizeBaseUrl(baseUrl)
+        if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        val payload = mapOf(
+            "remoteForceLock" to remoteForceLock,
+            "iconHidden" to iconHidden,
+            "faceRecognitionRequired" to faceRecognitionRequired,
+            "assignedChildId" to assignedChildId,
+            "assignedChildName" to assignedChildName
+        )
+        return request("PATCH", "$base/families/$familyCode/devices/$deviceId.json", gson.toJson(payload))
+    }
+
+    fun deleteDevice(baseUrl: String, familyCode: String, deviceId: String): CloudHttpResult {
+        val base = normalizeBaseUrl(baseUrl)
+        if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        return request("DELETE", "$base/families/$familyCode/devices/$deviceId.json", null)
+    }
+
+    fun putDevice(baseUrl: String, familyCode: String, device: ManagedDevice): CloudHttpResult {
+        val base = normalizeBaseUrl(baseUrl)
+        if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        return request("PUT", "$base/families/$familyCode/devices/${device.deviceId}.json", gson.toJson(device))
+    }
+
+    fun putLog(baseUrl: String, familyCode: String, log: ActivityLog): CloudHttpResult {
+        val base = normalizeBaseUrl(baseUrl)
+        if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        return request("PUT", "$base/families/$familyCode/logs/${log.id}.json", gson.toJson(log))
     }
 
     private fun fetchFamilyTree(
         base: String,
         code: String,
         onStateFetched: (FamilySettings?, List<ChildProfile>, List<ManagedDevice>, List<ActivityLog>) -> Unit
-    ): Boolean {
-        val raw = request("GET", "$base/families/$code.json", null) ?: return false
-        if (raw == "null" || raw.isBlank()) {
-            // Connected to DB, just no data written under this family code yet
-            return true
+    ): CloudHttpResult {
+        val res = request("GET", "$base/families/$code.json", null)
+        if (!res.ok) return res
+        val raw = res.body?.trim().orEmpty()
+        if (raw.isBlank() || raw == "null") {
+            onStateFetched(null, emptyList(), emptyList(), emptyList())
+            return res
         }
         return try {
-            val rootType = object : TypeToken<Map<String, Any?>>() {}.type
-            val rootMap: Map<String, Any?> = gson.fromJson(raw, rootType) ?: return true
+            val rootObj = JsonParser.parseString(raw).asJsonObject
 
-            val settingsObj = rootMap["settings"]?.let {
-                runCatching { gson.fromJson(gson.toJson(it), FamilySettings::class.java) }.getOrNull()
+            val settingsObj = if (rootObj.has("settings") && rootObj.get("settings").isJsonObject) {
+                runCatching { gson.fromJson(rootObj.get("settings"), FamilySettings::class.java) }.getOrNull()
+            } else null
+
+            val children = mutableListOf<ChildProfile>()
+            if (rootObj.has("children") && rootObj.get("children").isJsonObject) {
+                for ((_, el) in rootObj.getAsJsonObject("children").entrySet()) {
+                    if (el.isJsonObject) {
+                        runCatching { gson.fromJson(el, ChildProfile::class.java) }
+                            .getOrNull()
+                            ?.let { children.add(decodeChildFromRtdb(it)) }
+                    }
+                }
             }
 
-            val childrenMap = rootMap["children"] as? Map<*, *>
-            val children = childrenMap?.values?.mapNotNull {
-                runCatching { gson.fromJson(gson.toJson(it), ChildProfile::class.java) }.getOrNull()
-            }?.sortedBy { it.name.lowercase() } ?: emptyList()
+            val devices = mutableListOf<ManagedDevice>()
+            if (rootObj.has("devices") && rootObj.get("devices").isJsonObject) {
+                for ((_, el) in rootObj.getAsJsonObject("devices").entrySet()) {
+                    if (el.isJsonObject) {
+                        runCatching { gson.fromJson(el, ManagedDevice::class.java) }
+                            .getOrNull()
+                            ?.let { if (it.deviceId.isNotBlank()) devices.add(it) }
+                    }
+                }
+            }
 
-            val devicesMap = rootMap["devices"] as? Map<*, *>
-            val devices = devicesMap?.values?.mapNotNull {
-                runCatching { gson.fromJson(gson.toJson(it), ManagedDevice::class.java) }.getOrNull()
-            }?.sortedByDescending { it.lastSeenTimestamp } ?: emptyList()
+            val logs = mutableListOf<ActivityLog>()
+            if (rootObj.has("logs") && rootObj.get("logs").isJsonObject) {
+                for ((_, el) in rootObj.getAsJsonObject("logs").entrySet()) {
+                    if (el.isJsonObject) {
+                        runCatching { gson.fromJson(el, ActivityLog::class.java) }
+                            .getOrNull()
+                            ?.let { logs.add(it) }
+                    }
+                }
+            }
 
-            val logsMap = rootMap["logs"] as? Map<*, *>
-            val logs = logsMap?.values?.mapNotNull {
-                runCatching { gson.fromJson(gson.toJson(it), ActivityLog::class.java) }.getOrNull()
-            }?.sortedByDescending { it.timestamp }?.take(80) ?: emptyList()
-
-            onStateFetched(settingsObj, children, devices, logs)
-            true
+            onStateFetched(
+                settingsObj,
+                children.sortedBy { it.name.lowercase() },
+                devices.sortedByDescending { it.lastSeenTimestamp },
+                logs.sortedByDescending { it.timestamp }.take(80)
+            )
+            res
         } catch (e: Exception) {
             Log.e(TAG, "Failed parsing cloud snapshot: ${e.message}")
-            false
+            CloudHttpResult(false, 200, error = "Parse error: ${e.message}")
         }
     }
 
-    private fun request(method: String, urlStr: String, body: String?): String? {
+    private fun encodeChildForRtdb(child: ChildProfile): ChildProfile {
+        return child.copy(
+            perAppLimitsMinutes = child.perAppLimitsMinutes.mapKeys { it.key.replace(".", DOT_TOKEN) },
+            perAppUsedSecondsToday = child.perAppUsedSecondsToday.mapKeys { it.key.replace(".", DOT_TOKEN) },
+            topAppsSecondsToday = child.topAppsSecondsToday.mapKeys { it.key.replace(".", DOT_TOKEN) }
+        )
+    }
+
+    private fun decodeChildFromRtdb(child: ChildProfile): ChildProfile {
+        return child.copy(
+            perAppLimitsMinutes = child.perAppLimitsMinutes.mapKeys { it.key.replace(DOT_TOKEN, ".") },
+            perAppUsedSecondsToday = child.perAppUsedSecondsToday.mapKeys { it.key.replace(DOT_TOKEN, ".") },
+            topAppsSecondsToday = child.topAppsSecondsToday.mapKeys { it.key.replace(DOT_TOKEN, ".") }
+        )
+    }
+
+    private fun request(method: String, urlStr: String, body: String?): CloudHttpResult {
         return try {
+            // Android's HttpURLConnection rejects "PATCH" on some API levels; Firebase RTDB supports
+            // POST with X-HTTP-Method-Override: PATCH cleanly on every Android version!
+            val actualMethod = if (method == "PATCH") "POST" else method
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = method
+                requestMethod = actualMethod
                 connectTimeout = 6000
                 readTimeout = 6000
                 setRequestProperty("Accept", "application/json")
+                if (method == "PATCH") {
+                    setRequestProperty("X-HTTP-Method-Override", "PATCH")
+                }
                 if (body != null) {
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
@@ -160,16 +300,25 @@ class CloudRestSyncEngine {
                 conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
             val code = conn.responseCode
-            val result = if (code in 200..299) {
-                conn.inputStream.bufferedReader().use { it.readText() }
+            val resultBody = if (code in 200..299) {
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             } else {
-                null
+                conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
             }
             conn.disconnect()
-            result
+            if (code in 200..299) {
+                CloudHttpResult(true, code, body = resultBody)
+            } else {
+                val hint = when (code) {
+                    401, 403 -> "HTTP $code Permission Denied — in Firebase Realtime DB -> Rules, set \".read\": true and \".write\": true"
+                    404 -> "HTTP 404 — check your Firebase Realtime Database URL"
+                    else -> "HTTP $code: ${resultBody?.take(80) ?: "Failed"}"
+                }
+                CloudHttpResult(false, code, error = hint)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "$method $urlStr failed: ${e.message}")
-            null
+            CloudHttpResult(false, 0, error = "Network error: ${e.message ?: "No internet"}")
         }
     }
 }

@@ -83,6 +83,11 @@ fun MockingFaceCanvas(
                     MockingStyle.SILLY_WINK -> drawSillyWinkFace(cx, cy, radius, tongueWiggle, bounce)
                     MockingStyle.LAUGHING_CLOWN -> drawLaughingClownFace(cx, cy, radius, tongueWiggle, bounce)
                     MockingStyle.SLEEPY_OWL -> drawSleepyOwlFace(cx, cy, radius, bounce)
+                    MockingStyle.COMO_CHICK -> drawComoChickFace(cx, cy, radius, tongueWiggle, bounce)
+                    MockingStyle.LARVA_RED -> drawLarvaFace(cx, cy, radius, tongueWiggle, bounce, isRed = true)
+                    MockingStyle.LARVA_YELLOW -> drawLarvaFace(cx, cy, radius, tongueWiggle, bounce, isRed = false)
+                    MockingStyle.CHEEKY_BUNNY -> drawCheekyBunnyFace(cx, cy, radius, tongueWiggle, bounce)
+                    MockingStyle.SILLY_FROG -> drawSillyFrogFace(cx, cy, radius, tongueWiggle, bounce)
                 }
             }
         }
@@ -332,5 +337,299 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawSleepyOwlFace(
         Color(0xFF3F51B5),
         radius = r * (0.10f + bounce * 0.06f),
         center = Offset(cx, cy + r * 0.50f)
+    )
+}
+
+/** Cute chubby Como-style yellow baby chick with bouncy top tuft, rosy cheeks & cheeky tongue! */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawComoChickFace(
+    cx: Float,
+    cy: Float,
+    r: Float,
+    wiggle: Float,
+    bounce: Float
+) {
+    val wingFlap = wiggle * r * 0.14f
+    // Little flapping yellow wings
+    drawOval(
+        color = Color(0xFFFFEE58),
+        topLeft = Offset(cx - r * 1.24f, cy - r * 0.05f - wingFlap),
+        size = Size(r * 0.45f, r * 0.56f)
+    )
+    drawOval(
+        color = Color(0xFFFBC02D),
+        topLeft = Offset(cx - r * 1.24f, cy - r * 0.05f - wingFlap),
+        size = Size(r * 0.45f, r * 0.56f),
+        style = Stroke(width = r * 0.045f)
+    )
+    drawOval(
+        color = Color(0xFFFFEE58),
+        topLeft = Offset(cx + r * 0.79f, cy - r * 0.05f + wingFlap),
+        size = Size(r * 0.45f, r * 0.56f)
+    )
+    drawOval(
+        color = Color(0xFFFBC02D),
+        topLeft = Offset(cx + r * 0.79f, cy - r * 0.05f + wingFlap),
+        size = Size(r * 0.45f, r * 0.56f),
+        style = Stroke(width = r * 0.045f)
+    )
+
+    // Iconic curly Como feather tuft on top of head
+    val tuftPath = Path().apply {
+        moveTo(cx, cy - r * 0.94f)
+        quadraticTo(cx - r * 0.28f, cy - r * 1.38f, cx - r * 0.05f, cy - r * 1.25f)
+        quadraticTo(cx + r * 0.25f, cy - r * 1.48f, cx + r * 0.14f, cy - r * 0.95f)
+    }
+    drawPath(tuftPath, Color(0xFFFFF176))
+    drawPath(tuftPath, Color(0xFFF9A825), style = Stroke(width = r * 0.055f, cap = StrokeCap.Round))
+
+    // Chubby round chick body/head (slightly wider at bottom)
+    drawOval(
+        color = Color(0xFFFFF176),
+        topLeft = Offset(cx - r * 1.04f, cy - r * 0.96f),
+        size = Size(r * 2.08f, r * 1.94f)
+    )
+    drawOval(
+        color = Color(0xFFF9A825),
+        topLeft = Offset(cx - r * 1.04f, cy - r * 0.96f),
+        size = Size(r * 2.08f, r * 1.94f),
+        style = Stroke(width = r * 0.06f)
+    )
+
+    // Big cute rosy cheeks
+    drawOval(
+        color = Color(0xAAFF80AB),
+        topLeft = Offset(cx - r * 0.76f, cy + r * 0.04f),
+        size = Size(r * 0.36f, r * 0.24f)
+    )
+    drawOval(
+        color = Color(0xAAFF80AB),
+        topLeft = Offset(cx + r * 0.40f, cy + r * 0.04f),
+        size = Size(r * 0.36f, r * 0.24f)
+    )
+
+    // Big sparkly kawaii eyes (one winking playfully!)
+    val leftEye = Offset(cx - r * 0.36f, cy - r * 0.16f)
+    val rightEye = Offset(cx + r * 0.36f, cy - r * 0.16f)
+    drawCircle(Color(0xFF212121), radius = r * 0.17f, center = leftEye)
+    drawCircle(Color.White, radius = r * 0.065f, center = Offset(leftEye.x - r * 0.05f, leftEye.y - r * 0.05f))
+    drawCircle(Color.White, radius = r * 0.03f, center = Offset(leftEye.x + r * 0.05f, leftEye.y + r * 0.05f))
+
+    // Right eye cheeky happy wink arc
+    val winkArc = Path().apply {
+        moveTo(rightEye.x - r * 0.17f, rightEye.y + r * 0.02f)
+        quadraticTo(rightEye.x, rightEye.y - r * 0.20f, rightEye.x + r * 0.17f, rightEye.y + r * 0.04f)
+    }
+    drawPath(winkArc, Color(0xFF212121), style = Stroke(width = r * 0.075f, cap = StrokeCap.Round))
+
+    // Cute orange open beak + tiny wiggling teasing tongue!
+    val upperBeak = Path().apply {
+        moveTo(cx - r * 0.24f, cy + r * 0.08f)
+        quadraticTo(cx, cy - r * 0.08f, cx + r * 0.24f, cy + r * 0.08f)
+        quadraticTo(cx, cy + r * 0.22f, cx - r * 0.24f, cy + r * 0.08f)
+        close()
+    }
+    drawPath(upperBeak, Color(0xFFFF7043))
+    val lowerBeak = Path().apply {
+        moveTo(cx - r * 0.18f, cy + r * 0.14f)
+        quadraticTo(cx, cy + r * 0.44f, cx + r * 0.18f, cy + r * 0.14f)
+        close()
+    }
+    drawPath(lowerBeak, Color(0xFFE64A19))
+
+    // Mini wiggling pink tongue
+    drawRoundRect(
+        color = Color(0xFFFF4081),
+        topLeft = Offset(cx - r * 0.11f + wiggle * r * 0.06f, cy + r * 0.20f),
+        size = Size(r * 0.22f, r * 0.30f + bounce * r * 0.05f),
+        cornerRadius = CornerRadius(r * 0.11f, r * 0.11f)
+    )
+}
+
+/** Hilarious Larva-style Red or Yellow cartoon caterpillar with giant googly eyes & goofy grin! */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawLarvaFace(
+    cx: Float,
+    cy: Float,
+    r: Float,
+    wiggle: Float,
+    bounce: Float,
+    isRed: Boolean
+) {
+    val bodyColor = if (isRed) Color(0xFFFF3D3D) else Color(0xFFFFEB3B)
+    val bellyColor = if (isRed) Color(0xFFFFCC80) else Color(0xFFFFF9C4)
+    val outlineColor = if (isRed) Color(0xFFB71C1C) else Color(0xFFF57F17)
+
+    // Bouncy Larva antennae on top
+    val antWobble = wiggle * r * 0.12f
+    if (isRed) {
+        // Two wiggly red antennae
+        drawLine(outlineColor, Offset(cx - r * 0.26f, cy - r * 0.96f), Offset(cx - r * 0.44f + antWobble, cy - r * 1.32f), strokeWidth = r * 0.08f, cap = StrokeCap.Round)
+        drawLine(outlineColor, Offset(cx + r * 0.26f, cy - r * 0.96f), Offset(cx + r * 0.44f - antWobble, cy - r * 1.32f), strokeWidth = r * 0.08f, cap = StrokeCap.Round)
+        drawCircle(bodyColor, radius = r * 0.11f, center = Offset(cx - r * 0.44f + antWobble, cy - r * 1.32f))
+        drawCircle(bodyColor, radius = r * 0.11f, center = Offset(cx + r * 0.44f - antWobble, cy - r * 1.32f))
+    } else {
+        // Classic Yellow Larva single silly bouncy antenna
+        drawLine(outlineColor, Offset(cx, cy - r * 0.96f), Offset(cx + antWobble * 1.4f, cy - r * 1.35f), strokeWidth = r * 0.09f, cap = StrokeCap.Round)
+        drawCircle(bodyColor, radius = r * 0.13f, center = Offset(cx + antWobble * 1.4f, cy - r * 1.35f))
+    }
+
+    // Chubby sausage/pill caterpillar body
+    drawRoundRect(
+        color = bodyColor,
+        topLeft = Offset(cx - r * 0.86f, cy - r * 1.02f),
+        size = Size(r * 1.72f, r * 2.04f),
+        cornerRadius = CornerRadius(r * 0.86f, r * 0.86f)
+    )
+    // Soft striped belly accent
+    drawOval(
+        color = bellyColor,
+        topLeft = Offset(cx - r * 0.58f, cy + r * 0.46f),
+        size = Size(r * 1.16f, r * 0.48f)
+    )
+    drawRoundRect(
+        color = outlineColor,
+        topLeft = Offset(cx - r * 0.86f, cy - r * 1.02f),
+        size = Size(r * 1.72f, r * 2.04f),
+        cornerRadius = CornerRadius(r * 0.86f, r * 0.86f),
+        style = Stroke(width = r * 0.06f)
+    )
+
+    // Giant popping mismatched Larva googly eyes!
+    val leftEye = Offset(cx - r * 0.34f, cy - r * 0.34f)
+    val rightEye = Offset(cx + r * 0.34f, cy - r * 0.36f)
+    val leftR = if (isRed) r * 0.34f else r * 0.30f
+    val rightR = if (isRed) r * 0.26f else r * 0.34f
+    drawCircle(Color.White, radius = leftR, center = leftEye)
+    drawCircle(Color.White, radius = rightR, center = rightEye)
+    drawCircle(Color(0xFF212121), radius = leftR, center = leftEye, style = Stroke(width = r * 0.045f))
+    drawCircle(Color(0xFF212121), radius = rightR, center = rightEye, style = Stroke(width = r * 0.045f))
+
+    // Crazy rolling tiny pupils
+    drawCircle(Color(0xFF111111), radius = r * 0.09f, center = Offset(leftEye.x + r * 0.08f + wiggle * r * 0.06f, leftEye.y + bounce * r * 0.05f))
+    drawCircle(Color(0xFF111111), radius = r * 0.085f, center = Offset(rightEye.x - r * 0.08f - wiggle * r * 0.06f, rightEye.y - bounce * r * 0.04f))
+
+    // Huge hilarious wide-open Larva mouth
+    val mouthPath = Path().apply {
+        moveTo(cx - r * 0.56f, cy + r * 0.14f)
+        quadraticTo(cx, cy + r * 0.78f, cx + r * 0.56f, cy + r * 0.14f)
+        close()
+    }
+    drawPath(mouthPath, Color(0xFF6A0026))
+    // Silly buck tooth!
+    drawRoundRect(
+        color = Color.White,
+        topLeft = Offset(cx - r * 0.18f, cy + r * 0.15f),
+        size = Size(r * 0.22f, r * 0.18f),
+        cornerRadius = CornerRadius(r * 0.05f, r * 0.05f)
+    )
+    // Giant floppy wiggling pink tongue
+    val tongueX = cx - r * 0.20f + wiggle * r * 0.12f
+    drawRoundRect(
+        color = Color(0xFFFF4081),
+        topLeft = Offset(tongueX, cy + r * 0.32f),
+        size = Size(r * 0.40f, r * 0.48f),
+        cornerRadius = CornerRadius(r * 0.20f, r * 0.20f)
+    )
+}
+
+/** Cute pastel Cheeky Bunny with one floppy ear, buck teeth & teasing tongue! */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawCheekyBunnyFace(
+    cx: Float,
+    cy: Float,
+    r: Float,
+    wiggle: Float,
+    bounce: Float
+) {
+    // Tall left bunny ear
+    drawOval(Color(0xFFFFF8FA), topLeft = Offset(cx - r * 0.62f, cy - r * 1.65f), size = Size(r * 0.42f, r * 0.96f))
+    drawOval(Color(0xFFF48FB1), topLeft = Offset(cx - r * 0.52f, cy - r * 1.50f), size = Size(r * 0.22f, r * 0.68f))
+    drawOval(Color(0xFFEC407A), topLeft = Offset(cx - r * 0.62f, cy - r * 1.65f), size = Size(r * 0.42f, r * 0.96f), style = Stroke(width = r * 0.045f))
+
+    // Floppy right bunny ear bouncing!
+    rotate(degrees = 32f + wiggle * 10f, pivot = Offset(cx + r * 0.38f, cy - r * 0.85f)) {
+        drawOval(Color(0xFFFFF8FA), topLeft = Offset(cx + r * 0.20f, cy - r * 1.60f), size = Size(r * 0.42f, r * 0.92f))
+        drawOval(Color(0xFFF48FB1), topLeft = Offset(cx + r * 0.30f, cy - r * 1.46f), size = Size(r * 0.22f, r * 0.64f))
+        drawOval(Color(0xFFEC407A), topLeft = Offset(cx + r * 0.20f, cy - r * 1.60f), size = Size(r * 0.42f, r * 0.92f), style = Stroke(width = r * 0.045f))
+    }
+
+    // Round white-pink bunny face
+    drawCircle(Color(0xFFFFF8FA), radius = r * 0.95f, center = Offset(cx, cy + r * 0.05f))
+    drawCircle(Color(0xFFEC407A), radius = r * 0.95f, center = Offset(cx, cy + r * 0.05f), style = Stroke(width = r * 0.055f))
+
+    // Rosy cheeks
+    drawCircle(Color(0x99FF80AB), radius = r * 0.19f, center = Offset(cx - r * 0.55f, cy + r * 0.22f))
+    drawCircle(Color(0x99FF80AB), radius = r * 0.19f, center = Offset(cx + r * 0.55f, cy + r * 0.22f))
+
+    // Winking left eye + big sparkly right eye
+    val winkPath = Path().apply {
+        moveTo(cx - r * 0.50f, cy - r * 0.08f)
+        quadraticTo(cx - r * 0.32f, cy - r * 0.26f, cx - r * 0.14f, cy - r * 0.08f)
+    }
+    drawPath(winkPath, Color(0xFF3E2723), style = Stroke(width = r * 0.075f, cap = StrokeCap.Round))
+    drawCircle(Color(0xFF3E2723), radius = r * 0.15f, center = Offset(cx + r * 0.34f, cy - r * 0.10f))
+    drawCircle(Color.White, radius = r * 0.055f, center = Offset(cx + r * 0.29f, cy - r * 0.15f))
+
+    // Twitching pink nose
+    drawOval(Color(0xFFFF4081), topLeft = Offset(cx - r * 0.13f, cy + r * 0.06f + bounce * r * 0.03f), size = Size(r * 0.26f, r * 0.17f))
+
+    // Cheeky bunny smile + buck tooth + side tongue
+    val smile = Path().apply {
+        moveTo(cx - r * 0.32f, cy + r * 0.32f)
+        quadraticTo(cx, cy + r * 0.56f, cx + r * 0.32f, cy + r * 0.32f)
+    }
+    drawPath(smile, Color(0xFF4E342E), style = Stroke(width = r * 0.065f, cap = StrokeCap.Round))
+    drawRoundRect(
+        color = Color(0xFFFF4081),
+        topLeft = Offset(cx + r * 0.04f + wiggle * r * 0.05f, cy + r * 0.38f),
+        size = Size(r * 0.24f, r * 0.30f),
+        cornerRadius = CornerRadius(r * 0.12f, r * 0.12f)
+    )
+}
+
+/** Chubby green Silly Frog with giant top eyes & curling teasing pink frog tongue! */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawSillyFrogFace(
+    cx: Float,
+    cy: Float,
+    r: Float,
+    wiggle: Float,
+    bounce: Float
+) {
+    // Giant frog eye bumps on top of head
+    val leftEye = Offset(cx - r * 0.52f, cy - r * 0.68f)
+    val rightEye = Offset(cx + r * 0.52f, cy - r * 0.68f)
+    drawCircle(Color(0xFF66BB6A), radius = r * 0.42f, center = leftEye)
+    drawCircle(Color(0xFF66BB6A), radius = r * 0.42f, center = rightEye)
+    drawCircle(Color(0xFF2E7D32), radius = r * 0.42f, center = leftEye, style = Stroke(width = r * 0.05f))
+    drawCircle(Color(0xFF2E7D32), radius = r * 0.42f, center = rightEye, style = Stroke(width = r * 0.05f))
+
+    // Wide chubby frog face
+    drawOval(Color(0xFF66BB6A), topLeft = Offset(cx - r * 1.08f, cy - r * 0.62f), size = Size(r * 2.16f, r * 1.56f))
+    drawOval(Color(0xFF2E7D32), topLeft = Offset(cx - r * 1.08f, cy - r * 0.62f), size = Size(r * 2.16f, r * 1.56f), style = Stroke(width = r * 0.055f))
+
+    // Giant white eyeballs + goofy pupils
+    drawCircle(Color.White, radius = r * 0.29f, center = leftEye)
+    drawCircle(Color.White, radius = r * 0.29f, center = rightEye)
+    drawCircle(Color(0xFF1B1B1B), radius = r * 0.12f, center = Offset(leftEye.x + wiggle * r * 0.07f, leftEye.y + bounce * r * 0.04f))
+    drawCircle(Color(0xFF1B1B1B), radius = r * 0.12f, center = Offset(rightEye.x - wiggle * r * 0.07f, rightEye.y - bounce * r * 0.04f))
+    drawCircle(Color.White, radius = r * 0.045f, center = Offset(leftEye.x - r * 0.05f, leftEye.y - r * 0.06f))
+    drawCircle(Color.White, radius = r * 0.045f, center = Offset(rightEye.x - r * 0.05f, rightEye.y - r * 0.06f))
+
+    // Rosy cheeks
+    drawCircle(Color(0x99FF8A80), radius = r * 0.19f, center = Offset(cx - r * 0.68f, cy + r * 0.16f))
+    drawCircle(Color(0x99FF8A80), radius = r * 0.19f, center = Offset(cx + r * 0.68f, cy + r * 0.16f))
+
+    // Wide cheeky frog grin
+    val grin = Path().apply {
+        moveTo(cx - r * 0.66f, cy + r * 0.18f)
+        quadraticTo(cx, cy + r * 0.64f, cx + r * 0.66f, cy + r * 0.18f)
+    }
+    drawPath(grin, Color(0xFF1B5E20), style = Stroke(width = r * 0.075f, cap = StrokeCap.Round))
+
+    // Long bouncy frog tongue sticking out!
+    val tongueLen = r * (0.46f + bounce * 0.22f)
+    drawRoundRect(
+        color = Color(0xFFFF4081),
+        topLeft = Offset(cx - r * 0.16f + wiggle * r * 0.09f, cy + r * 0.34f),
+        size = Size(r * 0.32f, tongueLen),
+        cornerRadius = CornerRadius(r * 0.16f, r * 0.16f)
     )
 }

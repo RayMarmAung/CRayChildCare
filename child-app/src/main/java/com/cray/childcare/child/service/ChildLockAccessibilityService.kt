@@ -18,6 +18,15 @@ class ChildLockAccessibilityService : AccessibilityService() {
         var isRunning: Boolean = false
 
         @Volatile
+        var currentForegroundPackage: String = ""
+
+        @Volatile
+        var visibleWindowPackages: Set<String> = emptySet()
+
+        @Volatile
+        var onForegroundAppChanged: ((packageName: String) -> Unit)? = null
+
+        @Volatile
         var parentAuthorizedUntilMs: Long = 0L
 
         @Volatile
@@ -60,44 +69,26 @@ class ChildLockAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+
+        // Refresh ALL visible app windows (catches Split-Screen + Floating/PiP YouTube + Game simultaneously!)
+        refreshVisibleWindows()
+
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName) return
 
-        val parentAuthorized = System.currentTimeMillis() < parentAuthorizedUntilMs
-        val isWhitelisted = EMERGENCY_PACKAGES.contains(pkg) || allowedPackages.contains(pkg)
-
-        // 0. Always-on Anti-Uninstall & Anti-Disable Protection (unless Parent entered PIN)
-        if (!parentAuthorized) {
-            val eventText = (event.text?.joinToString(" ") ?: "").lowercase()
-            val className = (event.className?.toString() ?: "").lowercase()
-
-            val isUninstallAttempt = INSTALLER_PACKAGES.contains(pkg) &&
-                (eventText.contains("cray") || eventText.contains("system guard") || eventText.contains("uninstall"))
-
-            val isProtectedSettingsScreen = pkg == "com.android.settings" && (
-                eventText.contains("cray") ||
-                    eventText.contains("system guard") ||
-                    className.contains("deviceadmin") ||
-                    className.contains("accessibility") ||
-                    className.contains("installedappdetails")
-                )
-
-            if (isUninstallAttempt || isProtectedSettingsScreen) {
-                performGlobalAction(GLOBAL_ACTION_HOME)
-                onTamperAttemptDetected?.invoke(
-                    if (isUninstallAttempt) "Attempted to uninstall protection app!"
-                    else "Attempted to open protected Settings / Accessibility / App Info!"
-                )
-                return
-            }
+        // Track live foreground app (ignore transient system UI / keyboard overlays)
+        if (pkg != "com.android.systemui" &&
+            !pkg.contains("inputmethod") &&
+            pkg != currentForegroundPackage
+        ) {
+            currentForegroundPackage = pkg
+            onForegroundAppChanged?.invoke(pkg)
         }
 
-        // 1. If device is locked, block Settings / Uninstall and any non-whitelisted app
+        val isWhitelisted = EMERGENCY_PACKAGES.contains(pkg) || allowedPackages.contains(pkg)
+
+        // 1. If device is locked, allow whitelisted emergency/study apps and keep other apps behind lock
         if (isDeviceLocked) {
-            if (pkg == "com.android.settings" || INSTALLER_PACKAGES.contains(pkg)) {
-                performGlobalAction(GLOBAL_ACTION_BACK)
-                return
-            }
             if (!isWhitelisted) {
                 onNonWhitelistedAppWhileLocked?.invoke(pkg)
             }
@@ -108,6 +99,31 @@ class ChildLockAccessibilityService : AccessibilityService() {
         if (!isWhitelisted && blockedPackages.contains(pkg)) {
             performGlobalAction(GLOBAL_ACTION_HOME)
             onProhibitedAppDetected?.invoke(pkg)
+        }
+    }
+
+    private fun refreshVisibleWindows() {
+        try {
+            val found = linkedSetOf<String>()
+            for (win in windows) {
+                val rootPkg = win.root?.packageName?.toString() ?: continue
+                if (rootPkg != packageName &&
+                    rootPkg != "com.android.systemui" &&
+                    !rootPkg.contains("inputmethod") &&
+                    !rootPkg.contains("launcher") &&
+                    !rootPkg.contains("home")
+                ) {
+                    found.add(rootPkg)
+                }
+            }
+            if (found.isNotEmpty()) {
+                val changed = found != visibleWindowPackages
+                visibleWindowPackages = found
+                if (changed) {
+                    onForegroundAppChanged?.invoke(found.first())
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 

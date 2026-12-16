@@ -18,6 +18,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -72,6 +73,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -119,12 +121,14 @@ private fun ChildDaemonSetupRoot() {
     val settings by repository.settings.collectAsState()
     val lanConnected by repository.lanConnected.collectAsState()
     val cloudRestConnected by repository.cloudRestConnected.collectAsState()
+    val syncStatusMessage by repository.syncStatusMessage.collectAsState()
     val monitorStatus by ScreenTimeMonitorService.status.collectAsState()
 
     var familyCodeInput by remember { mutableStateOf(repository.getSavedFamilyCode()) }
     var deviceNameInput by remember { mutableStateOf(repository.getSavedDeviceName()) }
     var adminIpInput by remember { mutableStateOf(repository.getSavedAdminHostIp()) }
     var cloudUrlInput by remember { mutableStateOf(repository.getSavedCloudSyncUrl()) }
+    var wifiOnlyMode by remember { mutableStateOf(repository.isWifiOnlyMode()) }
     var faceRecogRequired by remember { mutableStateOf(repository.getLocalFaceRecognitionRequired()) }
     var isPaired by remember { mutableStateOf(repository.getSavedFamilyCode().isNotBlank()) }
     var parentAuthenticated by remember { mutableStateOf(repository.getSavedFamilyCode().isBlank()) }
@@ -173,11 +177,12 @@ private fun ChildDaemonSetupRoot() {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Icon(
-                Icons.Default.Shield,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(64.dp)
+            Image(
+                painter = painterResource(com.cray.childcare.shared.R.drawable.cray_logo),
+                contentDescription = "CRay Logo",
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(RoundedCornerShape(16.dp))
             )
             Spacer(Modifier.height(16.dp))
             Text(
@@ -250,8 +255,14 @@ private fun ChildDaemonSetupRoot() {
             TopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Shield, contentDescription = null, tint = Color.White)
-                        Spacer(Modifier.width(8.dp))
+                        Image(
+                            painter = painterResource(com.cray.childcare.shared.R.drawable.cray_logo),
+                            contentDescription = "CRay Logo",
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                        )
+                        Spacer(Modifier.width(10.dp))
                         Text("CRayChild Daemon Setup", color = Color.White, fontWeight = FontWeight.Bold)
                     }
                 },
@@ -295,7 +306,7 @@ private fun ChildDaemonSetupRoot() {
                             lanConnected ->
                                 "Connected to CRayAdmin on Wi-Fi (${repository.getDiscoveredAdminIp()}) • ${children.size} child profile(s) synced!"
                             isPaired ->
-                                "Connecting... Keep CRayAdmin open on same Wi-Fi, or enter Cloud Sync URL below for Mobile Data."
+                                "Sync Status: $syncStatusMessage"
                             else ->
                                 "Enter Family Code from CRayAdmin (works on same Wi-Fi, or add Cloud Sync URL for 4G/5G Mobile Data)."
                         },
@@ -332,14 +343,41 @@ private fun ChildDaemonSetupRoot() {
                         modifier = Modifier.fillMaxWidth()
                     )
                     if (!repository.isCloudAvailable) {
-                        OutlinedTextField(
-                            value = cloudUrlInput,
-                            onValueChange = { cloudUrlInput = it.trim() },
-                            label = { Text("Cloud Sync URL (For Mobile Data / Internet)") },
-                            placeholder = { Text("https://your-app-default-rtdb.firebaseio.com") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Wi-Fi Only Mode", fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = if (wifiOnlyMode) {
+                                        "ON — Connects directly to CRayAdmin on Home Wi-Fi (no cloud needed)"
+                                    } else {
+                                        "OFF — Uses Cloud Sync URL for 4G/5G Mobile Data"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = wifiOnlyMode,
+                                onCheckedChange = {
+                                    wifiOnlyMode = it
+                                    repository.setWifiOnlyMode(it)
+                                }
+                            )
+                        }
+                        if (!wifiOnlyMode) {
+                            OutlinedTextField(
+                                value = cloudUrlInput,
+                                onValueChange = { cloudUrlInput = it.trim() },
+                                label = { Text("Cloud Sync URL (For Mobile Data / Internet)") },
+                                placeholder = { Text("https://your-app-default-rtdb.firebaseio.com") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                         OutlinedTextField(
                             value = adminIpInput,
                             onValueChange = { adminIpInput = it.trim() },
@@ -384,6 +422,7 @@ private fun ChildDaemonSetupRoot() {
                             repository.saveFamilyCode(code)
                             repository.saveDeviceName(deviceNameInput.ifBlank { "Child Device" })
                             repository.saveAdminHostIp(adminIpInput)
+                            repository.setWifiOnlyMode(wifiOnlyMode)
                             repository.saveCloudSyncUrl(cloudUrlInput)
                             isPaired = true
                             scope.launch {
@@ -408,7 +447,15 @@ private fun ChildDaemonSetupRoot() {
                                     )
                                 )
                             }
-                            Toast.makeText(context, "Linking to Family $code on Wi-Fi...", Toast.LENGTH_SHORT).show()
+                            if (hasOverlay) {
+                                val reloadIntent = Intent(context, ScreenTimeMonitorService::class.java).apply {
+                                    action = ScreenTimeMonitorService.ACTION_RELOAD_CONFIG
+                                }
+                                ContextCompat.startForegroundService(context, reloadIntent)
+                                Toast.makeText(context, "Linked & Cloud/Wi-Fi Sync Active!", Toast.LENGTH_LONG).show()
+                            } else {
+                                Toast.makeText(context, "Linked! Now grant 'Display Over Other Apps' so Lock Screen can show.", Toast.LENGTH_LONG).show()
+                            }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -446,19 +493,8 @@ private fun ChildDaemonSetupRoot() {
                     PermissionRow("Usage Access (App Activity Report)", hasUsageStats) {
                         context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
                     }
-                    PermissionRow("Accessibility Guard (Block Apps & Bypass)", hasAccessibility) {
+                    PermissionRow("Accessibility Guard (Block Prohibited Apps)", hasAccessibility) {
                         context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                    }
-                    PermissionRow("Device Admin (Prevent Uninstall)", hasDeviceAdmin) {
-                        val comp = ComponentName(context, ChildDeviceAdminReceiver::class.java)
-                        val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
-                            putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, comp)
-                            putExtra(
-                                DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                                "Prevents children from uninstalling CRayChild."
-                            )
-                        }
-                        context.startActivity(intent)
                     }
                 }
             }
@@ -493,7 +529,7 @@ private fun ChildDaemonSetupRoot() {
 
                     Text("Status: ${monitorStatus.statusNote}", style = MaterialTheme.typography.bodyMedium)
 
-                    // Primary one-tap action: start daemon + hide launcher icon!
+                    // Primary one-tap action: start background daemon & close setup UI
                     Button(
                         onClick = {
                             if ((faceRecogRequired && !hasCamera) || !hasOverlay) {
@@ -515,10 +551,9 @@ private fun ChildDaemonSetupRoot() {
                             }
                             val svcIntent = Intent(context, ScreenTimeMonitorService::class.java)
                             ContextCompat.startForegroundService(context, svcIntent)
-                            LauncherIconHelper.setIconHidden(context, true)
                             Toast.makeText(
                                 context,
-                                "Daemon started & icon hidden! Use CRayAdmin to manage or unhide.",
+                                "Daemon running in background! Protected by Parent PIN.",
                                 Toast.LENGTH_LONG
                             ).show()
                             activity?.finishAndRemoveTask()
@@ -528,9 +563,9 @@ private fun ChildDaemonSetupRoot() {
                             .fillMaxWidth()
                             .height(52.dp)
                     ) {
-                        Icon(Icons.Default.VisibilityOff, contentDescription = null)
+                        Icon(Icons.Default.PlayArrow, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Start Daemon & Hide App Icon")
+                        Text("Start Background Daemon")
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

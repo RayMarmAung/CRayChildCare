@@ -36,6 +36,8 @@ import com.cray.childcare.shared.model.LockReason
 import com.cray.childcare.shared.model.LockWallpaper
 import com.cray.childcare.shared.model.ManagedDevice
 import com.cray.childcare.shared.model.MockingStyle
+import com.cray.childcare.shared.model.RewardMode
+import com.cray.childcare.shared.ui.VoiceAnnouncementPlayer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -73,6 +75,7 @@ class ScreenTimeMonitorService : LifecycleService() {
         private const val NOTIFICATION_ID = 4201
         const val ACTION_TEST_LOCK = "com.cray.childcare.child.TEST_LOCK"
         const val ACTION_STOP_SERVICE = "com.cray.childcare.child.STOP_SERVICE"
+        const val ACTION_RELOAD_CONFIG = "com.cray.childcare.child.RELOAD_CONFIG"
 
         private val _status = MutableStateFlow(MonitorStatus())
         val status: StateFlow<MonitorStatus> = _status.asStateFlow()
@@ -91,13 +94,40 @@ class ScreenTimeMonitorService : LifecycleService() {
     private var consecutiveCameraCoveredCount: Int = 0
     private var lastTamperAlertMs: Long = 0L
     private var lastAccessibilityAlertMs: Long = 0L
+    private var lastAdminIconHidden: Boolean? = null
+    private var lastRemoteDeviceLocked: Boolean = false
+    private var lastChildForceLocked: Boolean = false
+    private var lastLockChild: ChildProfile? = null
+    private var lastLockReason: LockReason = LockReason.REMOTE_LOCK
+    private var continuousUseSeconds: Long = 0L
+    private var lastScreenOffMs: Long = 0L
+    private var breakEndsAtMs: Long = 0L
+    private var lastPlayedVoiceId: String = ""
+    private val serviceStartTimeMs: Long = System.currentTimeMillis()
     private val shownWarningsToday = mutableSetOf<String>()
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_OFF -> isScreenInteractive = false
-                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> isScreenInteractive = true
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenInteractive = false
+                    lastScreenOffMs = System.currentTimeMillis()
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    isScreenInteractive = true
+                    // If tablet rested longer than the break duration, reset continuous timer naturally!
+                    if (lastScreenOffMs > 0L) {
+                        val active = repository.children.value.find { it.id == currentActiveChildId }
+                            ?: repository.children.value.firstOrNull()
+                        val restNeededMs = (active?.breakDurationMinutes ?: 10) * 60_000L
+                        if (System.currentTimeMillis() - lastScreenOffMs >= restNeededMs) {
+                            continuousUseSeconds = 0L
+                        }
+                    }
+                    if (overlayManager.isShowing) {
+                        lifecycleScope.launch { checkAutoUnlockIfLockExpired() }
+                    }
+                }
             }
         }
     }
@@ -142,6 +172,20 @@ class ScreenTimeMonitorService : LifecycleService() {
                 }
             }
         }
+        ChildLockAccessibilityService.onNonWhitelistedAppWhileLocked = { _ ->
+            if (!overlayManager.isShowing && System.currentTimeMillis() > parentOverrideUntilMs) {
+                lifecycleScope.launch {
+                    val activeChild = lastLockChild
+                        ?: repository.children.value.find { it.id == currentActiveChildId }
+                        ?: repository.children.value.firstOrNull()
+                    triggerLockdown(child = activeChild, reason = lastLockReason)
+                }
+            }
+        }
+        ChildLockAccessibilityService.onForegroundAppChanged = { _ ->
+            // Immediately push updated foreground app to CRayAdmin when child switches apps!
+            lifecycleScope.launch { sendDeviceHeartbeat() }
+        }
         ChildLockAccessibilityService.onTamperAttemptDetected = { reason ->
             lifecycleScope.launch {
                 val activeChild = repository.children.value.find { it.id == currentActiveChildId }
@@ -164,8 +208,17 @@ class ScreenTimeMonitorService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
+            ACTION_RELOAD_CONFIG -> {
+                val familyCode = repository.getSavedFamilyCode()
+                if (familyCode.isNotBlank()) {
+                    repository.startListening(familyCode)
+                    lifecycleScope.launch { sendDeviceHeartbeat() }
+                }
+            }
             ACTION_STOP_SERVICE -> {
                 ChildLockAccessibilityService.onProhibitedAppDetected = null
+        ChildLockAccessibilityService.onNonWhitelistedAppWhileLocked = null
+        ChildLockAccessibilityService.onForegroundAppChanged = null
         ChildLockAccessibilityService.blockedPackages = emptySet()
         overlayManager.dismiss()
                 stopSelf()
@@ -183,6 +236,13 @@ class ScreenTimeMonitorService : LifecycleService() {
                         wallpaper = sampleChild?.lockWallpaper ?: LockWallpaper.PINK_CHICKS,
                         playSound = sampleChild?.soundEnabled ?: true,
                         expectedPin = pin,
+                        isTestPreview = true,
+                        mathRewardMinutes = sampleChild?.mathRewardMinutes ?: 10,
+                        showMathQuizOption = true,
+                        reviewSheet = sampleChild?.reviewSheet,
+                        onMathRewardSolved = {
+                            _status.value = _status.value.copy(isLocked = false)
+                        },
                         onParentUnlocked = {
                             _status.value = _status.value.copy(isLocked = false)
                         }
@@ -199,41 +259,93 @@ class ScreenTimeMonitorService : LifecycleService() {
 
         // React immediately when parent locks/unlocks or hides/shows icon on this device remotely
         lifecycleScope.launch {
-            repository.devices.collectLatest { devices ->
-                val me = devices.find { it.deviceId == deviceId } ?: return@collectLatest
+            repository.devices.collect { devices ->
+                val me = devices.find { it.deviceId == deviceId } ?: return@collect
                 // Also keep local faceRecognitionRequired synced if Admin changes it remotely
                 repository.saveLocalFaceRecognitionRequired(me.faceRecognitionRequired)
-                LauncherIconHelper.setIconHidden(applicationContext, me.iconHidden)
-                if (me.remoteForceLock && !overlayManager.isShowing) {
-                    val activeChild = repository.children.value.find { it.id == currentActiveChildId }
-                    triggerLockdown(
-                        child = activeChild,
-                        reason = LockReason.REMOTE_LOCK
-                    )
-                } else if (!me.remoteForceLock && overlayManager.isShowing) {
-                    val activeChild = repository.children.value.find { it.id == currentActiveChildId }
-                    if (activeChild == null || !activeChild.shouldLockNow()) {
-                        withContext(Dispatchers.Main) { overlayManager.dismiss() }
-                        _status.value = _status.value.copy(isLocked = false)
+                // Only apply Admin's iconHidden flag when Admin explicitly changes it,
+                // so tapping "Start Daemon & Hide App Icon" locally isn't reverted to false!
+                if (lastAdminIconHidden != null && lastAdminIconHidden != me.iconHidden) {
+                    LauncherIconHelper.setIconHidden(applicationContext, me.iconHidden)
+                }
+                lastAdminIconHidden = me.iconHidden
+
+                val targetChild = repository.children.value.find { it.id == currentActiveChildId }
+                    ?: repository.children.value.find { it.id == me.assignedChildId }
+                    ?: repository.children.value.firstOrNull()
+
+                val unlockedByAdmin = lastRemoteDeviceLocked && !me.remoteForceLock
+                lastRemoteDeviceLocked = me.remoteForceLock
+
+                if (me.remoteForceLock) {
+                    if (!overlayManager.isShowing) {
+                        triggerLockdown(
+                            child = targetChild,
+                            reason = LockReason.REMOTE_LOCK
+                        )
+                    } else if (targetChild != null) {
+                        overlayManager.updateMessage(targetChild.mockingMessage)
                     }
+                } else if (unlockedByAdmin || (!me.remoteForceLock && overlayManager.isShowing && (targetChild == null || !targetChild.shouldLockNow()))) {
+                    // Instant remote unlock from CRayAdmin — no PIN needed!
+                    if (unlockedByAdmin) {
+                        parentOverrideUntilMs = System.currentTimeMillis() + 5 * 60_000L
+                    }
+                    withContext(Dispatchers.Main) { overlayManager.dismiss() }
+                    _status.value = _status.value.copy(isLocked = false, statusNote = "Unlocked remotely by Parent")
                 }
             }
         }
 
-        // React immediately when parent grants +15 min, updates blocked apps, or unlocks/locks the active child
+        // React immediately when parent grants +Extend, updates blocked apps, sends Lock Text, or locks/unlocks child
         lifecycleScope.launch {
-            repository.children.collectLatest { children ->
+            repository.children.collect { children ->
                 updateBlockedPackagesGuard(children)
-                val active = children.find { it.id == currentActiveChildId } ?: return@collectLatest
-                if (active.shouldLockNow() && System.currentTimeMillis() > parentOverrideUntilMs) {
+                val myDevice = repository.devices.value.find { it.deviceId == deviceId }
+                val active = children.find { it.id == currentActiveChildId }
+                    ?: children.find { it.id == myDevice?.assignedChildId }
+                    ?: children.firstOrNull()
+                    ?: return@collect
+
+                val unlockedChildByAdmin = lastChildForceLocked && !active.forceLocked
+                lastChildForceLocked = active.forceLocked
+
+                // Play any new incoming Real Voice Call / Spoken Message from Mom or Dad!
+                val voice = active.latestVoiceAnnouncement
+                if (voice != null &&
+                    voice.id.isNotBlank() &&
+                    voice.id != lastPlayedVoiceId &&
+                    voice.timestamp >= serviceStartTimeMs - 30_000L
+                ) {
+                    lastPlayedVoiceId = voice.id
+                    withContext(Dispatchers.Main) {
+                        overlayManager.showVoiceCallBanner(
+                            senderName = voice.senderName.ifBlank { "Mom / Dad" },
+                            caption = voice.textMessage.ifBlank { "🔊 Playing voice message..." }
+                        )
+                    }
+                    if (voice.audioPcmGzipBase64.isNotBlank()) {
+                        VoiceAnnouncementPlayer.playRealVoice(
+                            applicationContext,
+                            voice.audioPcmGzipBase64,
+                            voice.sampleRate
+                        )
+                    } else if (voice.textMessage.isNotBlank()) {
+                        VoiceAnnouncementPlayer.speakText(applicationContext, voice.textMessage)
+                    }
+                }
+
+                if (unlockedChildByAdmin && overlayManager.isShowing) {
+                    parentOverrideUntilMs = System.currentTimeMillis() + 5 * 60_000L
+                    withContext(Dispatchers.Main) { overlayManager.dismiss() }
+                    _status.value = _status.value.copy(isLocked = false, statusNote = "Unlocked remotely by Parent")
+                } else if (active.shouldLockNow() && System.currentTimeMillis() > parentOverrideUntilMs) {
                     if (!overlayManager.isShowing) {
                         triggerLockdown(active, active.currentLockReason())
                     } else {
-                        // Live-update lock screen text whenever parent edits it in CRayAdmin!
                         overlayManager.updateMessage(active.mockingMessage)
                     }
                 } else if (!active.shouldLockNow() && overlayManager.isShowing) {
-                    val myDevice = repository.devices.value.find { it.deviceId == deviceId }
                     if (myDevice?.remoteForceLock != true) {
                         withContext(Dispatchers.Main) { overlayManager.dismiss() }
                         _status.value = _status.value.copy(isLocked = false)
@@ -248,7 +360,11 @@ class ScreenTimeMonitorService : LifecycleService() {
             while (isActive) {
                 val intervalSec = repository.settings.value.checkIntervalSeconds.coerceIn(5, 120)
                 try {
-                    if (isScreenInteractive && !overlayManager.isShowing) {
+                    if (overlayManager.isShowing) {
+                        // Re-check clock every tick so bedtime (e.g., 21:00 -> 07:00) and
+                        // midnight daily-limit resets automatically unlock without manual action!
+                        checkAutoUnlockIfLockExpired()
+                    } else if (isScreenInteractive) {
                         runSingleFaceCheck(intervalSec)
                     }
                     sendDeviceHeartbeat()
@@ -257,6 +373,60 @@ class ScreenTimeMonitorService : LifecycleService() {
                 }
                 delay(intervalSec * 1000L)
             }
+        }
+    }
+
+    private suspend fun checkAutoUnlockIfLockExpired() {
+        if (!overlayManager.isShowing) return
+
+        // 1. Healthy Short Break auto-unlock when countdown ends
+        if (lastLockReason == LockReason.SHORT_BREAK) {
+            if (System.currentTimeMillis() >= breakEndsAtMs) {
+                breakEndsAtMs = 0L
+                withContext(Dispatchers.Main) { overlayManager.dismiss() }
+                _status.value = _status.value.copy(isLocked = false, statusNote = "Break finished — unlocked!")
+                repository.logActivity(
+                    ActivityLog(
+                        childId = lastLockChild?.id,
+                        childName = lastLockChild?.name,
+                        deviceId = repository.getOrCreateDeviceId(),
+                        deviceName = repository.getSavedDeviceName(),
+                        eventType = ActivityEventType.SHORT_BREAK_ENDED,
+                        message = "Short break finished on ${repository.getSavedDeviceName()} — auto-unlocked!"
+                    )
+                )
+            }
+            return
+        }
+
+        // 2. Only auto-unlock schedule/time locks (never bypass an active manual remote lock)
+        if (lastLockReason != LockReason.BEDTIME && lastLockReason != LockReason.TIME_UP) return
+
+        val deviceId = repository.getOrCreateDeviceId()
+        val myDevice = repository.devices.value.find { it.deviceId == deviceId }
+        if (myDevice?.remoteForceLock == true) return
+
+        val active = repository.children.value.find { it.id == currentActiveChildId }
+            ?: repository.children.value.find { it.id == myDevice?.assignedChildId }
+            ?: lastLockChild
+            ?: repository.children.value.firstOrNull()
+
+        if (active == null || !active.shouldLockNow()) {
+            withContext(Dispatchers.Main) { overlayManager.dismiss() }
+            _status.value = _status.value.copy(
+                isLocked = false,
+                statusNote = "Auto-unlocked (schedule/time reset)"
+            )
+            repository.logActivity(
+                ActivityLog(
+                    childId = active?.id,
+                    childName = active?.name,
+                    deviceId = deviceId,
+                    deviceName = repository.getSavedDeviceName(),
+                    eventType = ActivityEventType.UNLOCKED_REMOTE,
+                    message = "Auto-unlocked ${repository.getSavedDeviceName()} (bedtime ended / new day)"
+                )
+            )
         }
     }
 
@@ -386,7 +556,27 @@ class ScreenTimeMonitorService : LifecycleService() {
     ) {
         currentActiveChildId = matchedChild.id
         updateBlockedPackagesGuard(repository.children.value)
-        val fgPkg = queryCurrentForegroundAppPackage()
+        val activePkgs = queryAllActiveRunningPackages()
+        val fgPkg = activePkgs.firstOrNull() ?: queryCurrentForegroundAppPackage()
+
+        // Exclusive / Free Study App Check (e.g., Microsoft Teams, WPS Office, Zoom):
+        // Do NOT count usage time or break time when ONLY Free/Study apps are active!
+        // (If a game or YouTube is open alongside in Split-Screen/PiP, time still counts.)
+        val isPureStudyAppActive = fgPkg.isNotBlank() &&
+            matchedChild.allowedPackages.contains(fgPkg) &&
+            activePkgs.all { matchedChild.allowedPackages.contains(it) }
+
+        if (isPureStudyAppActive) {
+            val studyLabel = resolveFriendlyAppName(fgPkg).substringBefore(" (")
+            _status.value = _status.value.copy(
+                lastDetectedChildName = matchedChild.name,
+                lastConfidence = confidence,
+                lastCheckTimestamp = now,
+                statusNote = "Free / Study app ($studyLabel) — time paused!"
+            )
+            return
+        }
+
         _status.value = _status.value.copy(
             lastDetectedChildName = matchedChild.name,
             lastConfidence = confidence,
@@ -411,10 +601,6 @@ class ScreenTimeMonitorService : LifecycleService() {
                 )
             )
         }
-
-        // Skip blocking if child is in an Always-Allowed / Emergency app
-        val isWhitelisted = fgPkg.isNotBlank() && matchedChild.allowedPackages.contains(fgPkg)
-        if (isWhitelisted) return
 
         // Check 1: Prohibited app
         if (fgPkg.isNotBlank() && matchedChild.blockedPackages.contains(fgPkg) && now > parentOverrideUntilMs) {
@@ -474,6 +660,26 @@ class ScreenTimeMonitorService : LifecycleService() {
         // Check 4: Total daily screen time / bedtime / remote lock
         if (updatedChild.shouldLockNow() && now > parentOverrideUntilMs) {
             triggerLockdown(updatedChild, updatedChild.currentLockReason())
+            return
+        }
+
+        // Check 5: Healthy Short Break Time (e.g., 5–30 min break after 60 min use!)
+        if (matchedChild.breakEnabled && now > parentOverrideUntilMs) {
+            continuousUseSeconds += intervalSec.toLong()
+            val breakAfterSec = matchedChild.breakAfterMinutes.coerceIn(5, 240) * 60L
+            if (continuousUseSeconds >= breakAfterSec) {
+                continuousUseSeconds = 0L
+                val breakMins = matchedChild.breakDurationMinutes.coerceIn(1, 60)
+                breakEndsAtMs = now + breakMins * 60_000L
+                triggerLockdown(
+                    child = matchedChild,
+                    reason = LockReason.SHORT_BREAK,
+                    extraNote = matchedChild.breakMessage.ifBlank {
+                        "Break time! Drink a glass of water & exercise 5 min before continuing! 💧🤸"
+                    },
+                    countdownUntilMs = breakEndsAtMs
+                )
+            }
         }
     }
 
@@ -543,7 +749,8 @@ class ScreenTimeMonitorService : LifecycleService() {
     private suspend fun triggerLockdown(
         child: ChildProfile?,
         reason: LockReason,
-        extraNote: String? = null
+        extraNote: String? = null,
+        countdownUntilMs: Long = 0L
     ) {
         val reasonTitle = when (reason) {
             LockReason.TIME_UP -> "Screen Time Over!"
@@ -552,6 +759,7 @@ class ScreenTimeMonitorService : LifecycleService() {
             LockReason.PROHIBITED_APP -> "App Blocked!"
             LockReason.APP_TIME_UP -> "App Time Limit Reached!"
             LockReason.CAMERA_TAMPER -> "Camera Covered!"
+            LockReason.SHORT_BREAK -> "Healthy Break Time!"
             LockReason.NONE -> "Device Locked"
         }
         val eventType = when (reason) {
@@ -560,6 +768,7 @@ class ScreenTimeMonitorService : LifecycleService() {
             LockReason.PROHIBITED_APP -> ActivityEventType.BLOCKED_APP_OPENED
             LockReason.APP_TIME_UP -> ActivityEventType.APP_LIMIT_REACHED
             LockReason.CAMERA_TAMPER -> ActivityEventType.CAMERA_COVERED_TAMPER
+            LockReason.SHORT_BREAK -> ActivityEventType.SHORT_BREAK_STARTED
             else -> ActivityEventType.LOCKED_REMOTE
         }
 
@@ -569,6 +778,8 @@ class ScreenTimeMonitorService : LifecycleService() {
         } else {
             child?.mockingStyle ?: MockingStyle.TONGUE_OUT
         }
+        lastLockChild = child
+        lastLockReason = reason
 
         withContext(Dispatchers.Main) {
             overlayManager.show(
@@ -579,6 +790,46 @@ class ScreenTimeMonitorService : LifecycleService() {
                 wallpaper = child?.lockWallpaper ?: LockWallpaper.PINK_CHICKS,
                 playSound = child?.soundEnabled ?: true,
                 expectedPin = pin,
+                countdownUntilMs = countdownUntilMs,
+                mathRewardMinutes = if (reason == LockReason.TIME_UP && child != null && child.canClaimMathRewardToday()) {
+                    child.mathRewardMinutes.coerceIn(5, 30)
+                } else 0,
+                showMathQuizOption = child == null ||
+                    child.rewardMode == RewardMode.MATH_QUIZ ||
+                    child.rewardMode == RewardMode.BOTH ||
+                    child.reviewSheet?.isReady() != true,
+                reviewSheet = if (child != null &&
+                    (child.rewardMode == RewardMode.REVIEW_SHEET || child.rewardMode == RewardMode.BOTH)
+                ) child.reviewSheet else null,
+                onMathRewardSolved = { solvedEquation ->
+                    _status.value = _status.value.copy(
+                        isLocked = false,
+                        statusNote = "Math quiz solved! Bonus time added!"
+                    )
+                    lifecycleScope.launch {
+                        if (child != null) {
+                            repository.claimMathReward(child, solvedEquation)
+                        }
+                        sendDeviceHeartbeat()
+                    }
+                },
+                onCountdownFinished = {
+                    breakEndsAtMs = 0L
+                    _status.value = _status.value.copy(isLocked = false, statusNote = "Break finished — unlocked!")
+                    lifecycleScope.launch {
+                        repository.logActivity(
+                            ActivityLog(
+                                childId = child?.id,
+                                childName = child?.name,
+                                deviceId = repository.getOrCreateDeviceId(),
+                                deviceName = repository.getSavedDeviceName(),
+                                eventType = ActivityEventType.SHORT_BREAK_ENDED,
+                                message = "Short break finished on ${repository.getSavedDeviceName()} — auto-unlocked!"
+                            )
+                        )
+                        sendDeviceHeartbeat()
+                    }
+                },
                 allowedPackages = child?.allowedPackages ?: emptyList(),
                 onLaunchAllowedApp = { _ ->
                     _status.value = _status.value.copy(isLocked = false, statusNote = "In emergency/allowed app")
@@ -626,6 +877,9 @@ class ScreenTimeMonitorService : LifecycleService() {
         val existingRemoteLock = existing?.remoteForceLock ?: false
         val faceRecogReq = existing?.faceRecognitionRequired ?: repository.getLocalFaceRecognitionRequired()
         val activeChild = repository.children.value.find { it.id == currentActiveChildId }
+        val activePkgs = queryAllActiveRunningPackages()
+        val activeFriendlyNames = activePkgs.map { resolveFriendlyAppName(it) }
+        val primaryApp = activeFriendlyNames.firstOrNull() ?: ""
         val device = ManagedDevice(
             deviceId = deviceId,
             deviceName = repository.getSavedDeviceName(),
@@ -636,7 +890,8 @@ class ScreenTimeMonitorService : LifecycleService() {
             activeChildName = activeChild?.name,
             isLocked = overlayManager.isShowing,
             remoteForceLock = existingRemoteLock,
-            currentForegroundApp = queryCurrentForegroundAppPackage().substringAfterLast('.'),
+            currentForegroundApp = primaryApp,
+            activeRunningApps = activeFriendlyNames,
             batteryPercent = getBatteryPercent(),
             cameraMonitoringActive = faceRecogReq,
             faceRecognitionRequired = faceRecogReq,
@@ -689,10 +944,104 @@ class ScreenTimeMonitorService : LifecycleService() {
         return bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
     }
 
+    /**
+     * Returns ALL currently active / running user app packages:
+     * 1. Every visible window on screen (Split-Screen + Floating/PiP YouTube + Game simultaneously!)
+     * 2. Primary foreground app from Accessibility Service
+     * 3. Apps active in UsageEvents over the last 2 minutes (e.g., background YouTube/music + game)
+     */
+    private fun queryAllActiveRunningPackages(): List<String> {
+        val pkgs = linkedSetOf<String>()
+        // 1. All visible split-screen / floating / PiP windows
+        ChildLockAccessibilityService.visibleWindowPackages.forEach { pkg ->
+            if (isReportableUserApp(pkg)) pkgs.add(pkg)
+        }
+        // 2. Primary foreground app
+        val fg = ChildLockAccessibilityService.currentForegroundPackage
+        if (isReportableUserApp(fg)) pkgs.add(fg)
+
+        // 3. Recently active foreground & foreground-service apps (catches background YouTube + game!)
+        try {
+            val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val now = System.currentTimeMillis()
+            val events = usm.queryEvents(now - 2 * 60_000L, now)
+            val event = android.app.usage.UsageEvents.Event()
+            val activeFromEvents = linkedMapOf<String, Long>()
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event)
+                val pkg = event.packageName ?: continue
+                if (!isReportableUserApp(pkg)) continue
+                @Suppress("DEPRECATION")
+                when (event.eventType) {
+                    android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED,
+                    android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND,
+                    android.app.usage.UsageEvents.Event.FOREGROUND_SERVICE_START -> {
+                        activeFromEvents[pkg] = event.timeStamp
+                    }
+                    android.app.usage.UsageEvents.Event.FOREGROUND_SERVICE_STOP -> {
+                        activeFromEvents.remove(pkg)
+                    }
+                }
+            }
+            activeFromEvents.entries
+                .sortedByDescending { it.value }
+                .forEach { pkgs.add(it.key) }
+        } catch (_: Exception) {
+        }
+
+        if (pkgs.isEmpty()) {
+            val fallback = queryCurrentForegroundAppPackage()
+            if (isReportableUserApp(fallback)) pkgs.add(fallback)
+        }
+        return pkgs.take(6).toList()
+    }
+
+    private fun isReportableUserApp(pkg: String): Boolean {
+        if (pkg.isBlank() || pkg == packageName) return false
+        if (pkg == "com.android.systemui") return false
+        if (pkg.contains("inputmethod") || pkg.contains("keyboard")) return false
+        if (pkg.contains("launcher") || pkg.endsWith(".home")) return false
+        return true
+    }
+
+    private fun resolveFriendlyAppName(pkg: String): String {
+        if (pkg.isBlank()) return ""
+        val cached = cachedInstalledApps.find { it.packageName == pkg }?.appName
+        if (!cached.isNullOrBlank()) return "$cached ($pkg)"
+        return try {
+            val ai = packageManager.getApplicationInfo(pkg, 0)
+            val label = packageManager.getApplicationLabel(ai)?.toString()?.trim().orEmpty()
+            if (label.isNotBlank()) "$label ($pkg)" else pkg
+        } catch (_: Exception) {
+            pkg
+        }
+    }
+
     private fun queryCurrentForegroundAppPackage(): String {
+        // 1. Prefer real-time package from Accessibility Service (instant!)
+        val livePkg = ChildLockAccessibilityService.currentForegroundPackage
+        if (livePkg.isNotBlank() && livePkg != packageName) {
+            return livePkg
+        }
+        // 2. Fallback: UsageStatsManager.queryEvents (much fresher than queryUsageStats!)
         return try {
             val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
             val now = System.currentTimeMillis()
+            val events = usm.queryEvents(now - 5 * 60_000L, now)
+            val event = android.app.usage.UsageEvents.Event()
+            var latestPkg = ""
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event)
+                @Suppress("DEPRECATION")
+                if (event.eventType == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED ||
+                    event.eventType == android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND
+                ) {
+                    if (!event.packageName.isNullOrBlank() && event.packageName != packageName) {
+                        latestPkg = event.packageName
+                    }
+                }
+            }
+            if (latestPkg.isNotBlank()) return latestPkg
             val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 60_000L, now)
             stats?.maxByOrNull { it.lastTimeUsed }?.packageName ?: ""
         } catch (_: Exception) {
@@ -753,6 +1102,8 @@ class ScreenTimeMonitorService : LifecycleService() {
         } catch (_: Exception) {
         }
         ChildLockAccessibilityService.onProhibitedAppDetected = null
+        ChildLockAccessibilityService.onNonWhitelistedAppWhileLocked = null
+        ChildLockAccessibilityService.onForegroundAppChanged = null
         ChildLockAccessibilityService.blockedPackages = emptySet()
         overlayManager.dismiss()
         repository.stopListening()

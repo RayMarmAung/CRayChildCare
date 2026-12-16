@@ -10,6 +10,9 @@ import com.cray.childcare.shared.model.InstalledAppInfo
 import com.cray.childcare.shared.model.LockWallpaper
 import com.cray.childcare.shared.model.ManagedDevice
 import com.cray.childcare.shared.model.MockingStyle
+import com.cray.childcare.shared.model.ReviewSheet
+import com.cray.childcare.shared.model.RewardMode
+import com.cray.childcare.shared.model.VoiceAnnouncement
 import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -45,6 +48,7 @@ class FamilyRepository(
         private const val KEY_FACE_RECOG_REQUIRED = "face_recog_required"
         private const val KEY_ADMIN_HOST_IP = "admin_host_ip"
         private const val KEY_CLOUD_SYNC_URL = "cloud_sync_url"
+        private const val KEY_WIFI_ONLY_MODE = "wifi_only_mode"
         private const val KEY_LOCAL_CHILDREN = "local_children_json"
         private const val KEY_LOCAL_DEVICES = "local_devices_json"
         private const val KEY_LOCAL_LOGS = "local_logs_json"
@@ -61,6 +65,9 @@ class FamilyRepository(
 
     private val _cloudRestConnected = MutableStateFlow(false)
     val cloudRestConnected: StateFlow<Boolean> = _cloudRestConnected.asStateFlow()
+
+    private val _syncStatusMessage = MutableStateFlow("Ready")
+    val syncStatusMessage: StateFlow<String> = _syncStatusMessage.asStateFlow()
 
     val isCloudAvailable: Boolean = try {
         FirebaseApp.getApps(context).isNotEmpty()
@@ -138,6 +145,18 @@ class FamilyRepository(
         prefs.edit().putString(KEY_CLOUD_SYNC_URL, cloudRestSync.normalizeBaseUrl(url)).apply()
     }
 
+    fun isWifiOnlyMode(): Boolean {
+        return prefs.getBoolean(KEY_WIFI_ONLY_MODE, getSavedCloudSyncUrl().isBlank())
+    }
+
+    fun setWifiOnlyMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WIFI_ONLY_MODE, enabled).apply()
+    }
+
+    private fun activeCloudUrl(): String {
+        return if (isWifiOnlyMode()) "" else getSavedCloudSyncUrl()
+    }
+
     fun getLocalWifiIp(): String = lanSync.getLocalWifiIpAddress()
 
     fun getDiscoveredAdminIp(): String = lanSync.discoveredAdminHost ?: getSavedAdminHostIp()
@@ -156,12 +175,16 @@ class FamilyRepository(
         val db = firestore
         if (db == null) {
             loadLocalState(code)
-            val cloudUrl = getSavedCloudSyncUrl()
+            val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 // Cloud REST Sync over 4G/5G Mobile Data & any Wi-Fi!
                 cloudRestSync.startPolling(
                     baseUrlProvider = { getSavedCloudSyncUrl() },
                     familyCodeProvider = { getSavedFamilyCode() },
+                    onStatusChanged = { connected, msg ->
+                        _cloudRestConnected.value = connected
+                        _syncStatusMessage.value = msg
+                    },
                     onStateFetched = { s, c, d, l ->
                         _cloudRestConnected.value = true
                         if (s != null) {
@@ -206,12 +229,18 @@ class FamilyRepository(
                     }
                 )
                 _lanConnected.value = true
+                if (cloudUrl.isBlank()) {
+                    _syncStatusMessage.value = "Wi-Fi Only Mode • Host IP: ${getLocalWifiIp().ifBlank { "Connect to Wi-Fi" }}"
+                }
             } else {
                 lanSync.startChildClient(
                     familyCodeProvider = { getSavedFamilyCode() },
                     manualHostIpProvider = { getSavedAdminHostIp() },
                     onSnapshotReceived = { snap ->
                         _lanConnected.value = true
+                        if (activeCloudUrl().isBlank()) {
+                            _syncStatusMessage.value = "Wi-Fi Only Mode • Connected to CRayAdmin (${getDiscoveredAdminIp()})"
+                        }
                         _settings.value = snap.settings
                         _children.value = snap.children.sortedBy { it.name.lowercase() }
                         _devices.value = snap.devices.sortedByDescending { it.lastSeenTimestamp }
@@ -280,6 +309,36 @@ class FamilyRepository(
                         soundEnabled = doc.getBoolean("soundEnabled") ?: true,
                         warningMinutesBeforeLock = (doc.getLong("warningMinutesBeforeLock") ?: 15L).toInt(),
                         cameraCoverLockEnabled = doc.getBoolean("cameraCoverLockEnabled") ?: true,
+                        breakEnabled = doc.getBoolean("breakEnabled") ?: true,
+                        breakAfterMinutes = (doc.getLong("breakAfterMinutes") ?: 60L).toInt(),
+                        breakDurationMinutes = (doc.getLong("breakDurationMinutes") ?: 10L).toInt(),
+                        breakMessage = doc.getString("breakMessage")
+                            ?: "Break time! Drink a glass of water & exercise 5 min before continuing! 💧🤸",
+                        mathRewardEnabled = doc.getBoolean("mathRewardEnabled") ?: true,
+                        mathRewardMinutes = (doc.getLong("mathRewardMinutes") ?: 10L).toInt(),
+                        mathRewardClaimedDate = doc.getString("mathRewardClaimedDate") ?: "",
+                        rewardMode = runCatching {
+                            RewardMode.valueOf(doc.getString("rewardMode") ?: RewardMode.BOTH.name)
+                        }.getOrDefault(RewardMode.BOTH),
+                        reviewSheet = (doc.get("reviewSheet") as? Map<*, *>)?.let { m ->
+                            ReviewSheet(
+                                id = m["id"] as? String ?: "",
+                                title = m["title"] as? String ?: "Class Review Sheet",
+                                pageImageBase64 = m["pageImageBase64"] as? String ?: "",
+                                answerKey = (m["answerKey"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
+                                updatedAt = (m["updatedAt"] as? Number)?.toLong() ?: 0L
+                            )
+                        },
+                        latestVoiceAnnouncement = (doc.get("latestVoiceAnnouncement") as? Map<*, *>)?.let { m ->
+                            VoiceAnnouncement(
+                                id = m["id"] as? String ?: "",
+                                senderName = m["senderName"] as? String ?: "Mom / Dad",
+                                textMessage = m["textMessage"] as? String ?: "",
+                                audioPcmGzipBase64 = m["audioPcmGzipBase64"] as? String ?: "",
+                                sampleRate = (m["sampleRate"] as? Number)?.toInt() ?: 8000,
+                                timestamp = (m["timestamp"] as? Number)?.toLong() ?: 0L
+                            )
+                        },
                         faceEmbeddings = embeddings,
                         blockedPackages = (doc.get("blockedPackages") as? List<*>)
                             ?.mapNotNull { it as? String }
@@ -339,6 +398,8 @@ class FamilyRepository(
                         isLocked = doc.getBoolean("isLocked") ?: false,
                         remoteForceLock = doc.getBoolean("remoteForceLock") ?: false,
                         currentForegroundApp = doc.getString("currentForegroundApp") ?: "",
+                        activeRunningApps = (doc.get("activeRunningApps") as? List<*>)
+                            ?.mapNotNull { it as? String } ?: emptyList(),
                         batteryPercent = (doc.getLong("batteryPercent") ?: 100L).toInt(),
                         cameraMonitoringActive = doc.getBoolean("cameraMonitoringActive") ?: false,
                         faceRecognitionRequired = doc.getBoolean("faceRecognitionRequired") ?: true,
@@ -412,11 +473,12 @@ class FamilyRepository(
         val db = firestore
         if (db == null) {
             prefs.edit().putString(KEY_LOCAL_SETTINGS, gson.toJson(_settings.value)).apply()
-            val cloudUrl = getSavedCloudSyncUrl()
+            val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 withContext(Dispatchers.IO) {
-                    val ok = cloudRestSync.putSettings(cloudUrl, code, _settings.value)
-                    if (ok) _cloudRestConnected.value = true
+                    val res = cloudRestSync.putSettings(cloudUrl, code, _settings.value)
+                    _cloudRestConnected.value = res.ok
+                    if (!res.ok && res.error != null) _syncStatusMessage.value = res.error
                 }
             }
             return
@@ -440,11 +502,12 @@ class FamilyRepository(
             val updated = _children.value.filterNot { it.id == child.id } + child
             _children.value = updated.sortedBy { it.name.lowercase() }
             saveLocalChildren()
-            val cloudUrl = getSavedCloudSyncUrl()
+            val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 withContext(Dispatchers.IO) {
-                    val ok = cloudRestSync.putChild(cloudUrl, code, child)
-                    if (ok) _cloudRestConnected.value = true
+                    val res = cloudRestSync.putChild(cloudUrl, code, child)
+                    _cloudRestConnected.value = res.ok
+                    if (!res.ok && res.error != null) _syncStatusMessage.value = res.error
                 }
             }
             return
@@ -472,6 +535,33 @@ class FamilyRepository(
             "soundEnabled" to child.soundEnabled,
             "warningMinutesBeforeLock" to child.warningMinutesBeforeLock,
             "cameraCoverLockEnabled" to child.cameraCoverLockEnabled,
+            "breakEnabled" to child.breakEnabled,
+            "breakAfterMinutes" to child.breakAfterMinutes,
+            "breakDurationMinutes" to child.breakDurationMinutes,
+            "breakMessage" to child.breakMessage,
+            "mathRewardEnabled" to child.mathRewardEnabled,
+            "mathRewardMinutes" to child.mathRewardMinutes,
+            "mathRewardClaimedDate" to child.mathRewardClaimedDate,
+            "rewardMode" to child.rewardMode.name,
+            "reviewSheet" to child.reviewSheet?.let { rs ->
+                mapOf(
+                    "id" to rs.id,
+                    "title" to rs.title,
+                    "pageImageBase64" to rs.pageImageBase64,
+                    "answerKey" to rs.answerKey,
+                    "updatedAt" to rs.updatedAt
+                )
+            },
+            "latestVoiceAnnouncement" to child.latestVoiceAnnouncement?.let { v ->
+                mapOf(
+                    "id" to v.id,
+                    "senderName" to v.senderName,
+                    "textMessage" to v.textMessage,
+                    "audioPcmGzipBase64" to v.audioPcmGzipBase64,
+                    "sampleRate" to v.sampleRate,
+                    "timestamp" to v.timestamp
+                )
+            },
             "faceEmbeddings" to embeddingsMap,
             "blockedPackages" to child.blockedPackages.distinct(),
             "allowedPackages" to child.allowedPackages.distinct(),
@@ -494,7 +584,7 @@ class FamilyRepository(
         if (db == null) {
             _children.value = _children.value.filterNot { it.id == childId }
             saveLocalChildren()
-            val cloudUrl = getSavedCloudSyncUrl()
+            val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 withContext(Dispatchers.IO) {
                     cloudRestSync.deleteChild(cloudUrl, code, childId)
@@ -529,12 +619,21 @@ class FamilyRepository(
         val db = firestore
         if (db == null) {
             applyLocalTimeIncrement(childId, deltaSeconds, foregroundPackage)
-            val cloudUrl = getSavedCloudSyncUrl()
+            val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 val updatedChild = _children.value.find { it.id == childId }
                 if (updatedChild != null) {
                     withContext(Dispatchers.IO) {
-                        cloudRestSync.putChild(cloudUrl, code, updatedChild)
+                        cloudRestSync.patchChildUsage(
+                            baseUrl = cloudUrl,
+                            familyCode = code,
+                            childId = updatedChild.id,
+                            usedSecondsToday = updatedChild.usedSecondsToday,
+                            perAppUsedSecondsToday = updatedChild.perAppUsedSecondsToday,
+                            topAppsSecondsToday = updatedChild.topAppsSecondsToday,
+                            dailyHistoryMinutes = updatedChild.dailyHistoryMinutes,
+                            lastUpdatedDate = updatedChild.lastUpdatedDate
+                        )
                     }
                 }
             }
@@ -596,6 +695,29 @@ class FamilyRepository(
         }
     }
 
+    suspend fun claimMathReward(child: ChildProfile, solvedQuestion: String) {
+        if (!child.canClaimMathRewardToday()) return
+        val today = LocalDate.now().toString()
+        val rewardMins = child.mathRewardMinutes.coerceIn(5, 30)
+        val updated = child.copy(
+            bonusMinutesToday = child.effectiveBonusMinutesToday() + rewardMins,
+            mathRewardClaimedDate = today,
+            forceLocked = false,
+            lastUpdatedDate = today
+        )
+        saveChild(updated)
+        logActivity(
+            ActivityLog(
+                childId = child.id,
+                childName = child.name,
+                deviceId = getOrCreateDeviceId(),
+                deviceName = getSavedDeviceName(),
+                eventType = ActivityEventType.MATH_REWARD_EARNED,
+                message = "🎉 ${child.name} solved ($solvedQuestion) and earned +${rewardMins}m reward!"
+            )
+        )
+    }
+
     suspend fun addBonusMinutes(child: ChildProfile, minutes: Int) {
         val updated = child.copy(
             bonusMinutesToday = child.effectiveBonusMinutesToday() + minutes,
@@ -617,6 +739,14 @@ class FamilyRepository(
 
     suspend fun setChildForceLock(child: ChildProfile, locked: Boolean) {
         saveChild(child.copy(forceLocked = locked))
+        if (!locked) {
+            // Also clear remoteForceLock on devices belonging to this child so Unlock works instantly!
+            _devices.value
+                .filter { it.remoteForceLock && (it.assignedChildId == child.id || it.activeChildId == child.id || _children.value.size == 1) }
+                .forEach { dev ->
+                    updateDeviceStatus(dev.copy(remoteForceLock = false))
+                }
+        }
         logActivity(
             ActivityLog(
                 childId = child.id,
@@ -648,11 +778,25 @@ class FamilyRepository(
             val updated = _devices.value.filterNot { it.deviceId == toSave.deviceId } + toSave
             _devices.value = updated.sortedByDescending { it.lastSeenTimestamp }
             saveLocalDevices()
-            val cloudUrl = getSavedCloudSyncUrl()
+            val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 withContext(Dispatchers.IO) {
-                    val ok = cloudRestSync.putDevice(cloudUrl, code, toSave)
-                    if (ok) _cloudRestConnected.value = true
+                    val res = if (isAdminHost) {
+                        cloudRestSync.patchDeviceAdminFlags(
+                            baseUrl = cloudUrl,
+                            familyCode = code,
+                            deviceId = toSave.deviceId,
+                            remoteForceLock = toSave.remoteForceLock,
+                            iconHidden = toSave.iconHidden,
+                            faceRecognitionRequired = toSave.faceRecognitionRequired,
+                            assignedChildId = toSave.assignedChildId,
+                            assignedChildName = toSave.assignedChildName
+                        )
+                    } else {
+                        cloudRestSync.patchDeviceHeartbeatFromChild(cloudUrl, code, toSave)
+                    }
+                    _cloudRestConnected.value = res.ok
+                    if (!res.ok && res.error != null) _syncStatusMessage.value = res.error
                 }
             }
             if (!isAdminHost) {
@@ -674,6 +818,7 @@ class FamilyRepository(
             "isLocked" to device.isLocked,
             "remoteForceLock" to device.remoteForceLock,
             "currentForegroundApp" to device.currentForegroundApp,
+            "activeRunningApps" to device.activeRunningApps,
             "batteryPercent" to device.batteryPercent,
             "cameraMonitoringActive" to device.cameraMonitoringActive,
             "faceRecognitionRequired" to device.faceRecognitionRequired,
@@ -691,6 +836,15 @@ class FamilyRepository(
 
     suspend fun setDeviceRemoteForceLock(device: ManagedDevice, locked: Boolean) {
         updateDeviceStatus(device.copy(remoteForceLock = locked))
+        if (!locked) {
+            // Also clear forceLocked on the device's assigned/active child so Unlock works instantly!
+            val linkedChild = _children.value.find {
+                it.id == device.assignedChildId || it.id == device.activeChildId
+            } ?: _children.value.firstOrNull()
+            if (linkedChild != null && linkedChild.forceLocked) {
+                saveChild(linkedChild.copy(forceLocked = false))
+            }
+        }
         logActivity(
             ActivityLog(
                 deviceId = device.deviceId,
@@ -701,6 +855,28 @@ class FamilyRepository(
         )
     }
 
+    suspend fun deleteDevice(deviceId: String) {
+        val code = getSavedFamilyCode()
+        if (code.isBlank() || deviceId.isBlank()) return
+
+        val db = firestore
+        if (db == null) {
+            _devices.value = _devices.value.filterNot { it.deviceId == deviceId }
+            saveLocalDevices()
+            val cloudUrl = activeCloudUrl()
+            if (cloudUrl.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    cloudRestSync.deleteDevice(cloudUrl, code, deviceId)
+                }
+            }
+            return
+        }
+
+        db.collection("families").document(code)
+            .collection("devices").document(deviceId)
+            .delete().await()
+    }
+
     suspend fun logActivity(log: ActivityLog) {
         val code = getSavedFamilyCode()
         if (code.isBlank()) return
@@ -709,7 +885,7 @@ class FamilyRepository(
         if (db == null) {
             _logs.value = (listOf(log) + _logs.value).take(80)
             saveLocalLogs()
-            val cloudUrl = getSavedCloudSyncUrl()
+            val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 withContext(Dispatchers.IO) {
                     cloudRestSync.putLog(cloudUrl, code, log)

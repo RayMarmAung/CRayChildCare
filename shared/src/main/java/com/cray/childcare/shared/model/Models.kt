@@ -8,11 +8,21 @@ enum class MockingStyle(val displayName: String, val emoji: String) {
     TONGUE_OUT("Cheeky Tongue", "😜"),
     SILLY_WINK("Silly Wink", "🤪"),
     LAUGHING_CLOWN("Giggling Clown", "🤡"),
-    SLEEPY_OWL("Sleepy Bedtime", "🦉")
+    SLEEPY_OWL("Sleepy Bedtime", "🦉"),
+    COMO_CHICK("Como Chick", "🐤"),
+    LARVA_RED("Larva Red", "🐛"),
+    LARVA_YELLOW("Larva Yellow", "💛"),
+    CHEEKY_BUNNY("Cheeky Bunny", "🐰"),
+    SILLY_FROG("Silly Frog", "🐸")
 }
 
 enum class LockWallpaper(val displayName: String, val emoji: String, val previewColorHex: Long) {
     PINK_CHICKS("Pink Chicks", "🐣", 0xFFF8BBD0),
+    COMO_GARDEN("Como Garden", "🐤", 0xFFFFF59D),
+    LARVA_DUO("Larva Duo", "🐛", 0xFFFFCDD2),
+    BUNNY_MEADOW("Bunny Meadow", "🐰", 0xFFF3E5F5),
+    FROG_POND("Frog Pond", "🐸", 0xFFC8E6C9),
+    RAINBOW_HEARTS("Rainbow Hearts", "🌈", 0xFFE1BEE7),
     SKY_CLOUDS("Sky Clouds", "☁️", 0xFFB3E5FC),
     MINT_STARS("Mint Stars", "✨", 0xFFB2DFDB),
     SUNSET_CANDY("Candy", "🍬", 0xFFFFCCBC),
@@ -26,13 +36,39 @@ enum class LockReason {
     REMOTE_LOCK,
     PROHIBITED_APP,
     APP_TIME_UP,
-    CAMERA_TAMPER
+    CAMERA_TAMPER,
+    SHORT_BREAK
 }
 
 data class InstalledAppInfo(
     val packageName: String = "",
     val appName: String = ""
 )
+
+data class VoiceAnnouncement(
+    val id: String = UUID.randomUUID().toString(),
+    val senderName: String = "Mom / Dad",
+    val textMessage: String = "",
+    val audioPcmGzipBase64: String = "",
+    val sampleRate: Int = 8000,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+enum class RewardMode(val displayName: String) {
+    MATH_QUIZ("Math Quiz"),
+    REVIEW_SHEET("Class Review Sheet (PDF)"),
+    BOTH("Both (Child Chooses)")
+}
+
+data class ReviewSheet(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String = "Class Review Sheet",
+    val pageImageBase64: String = "",
+    val answerKey: List<String> = emptyList(),
+    val updatedAt: Long = System.currentTimeMillis()
+) {
+    fun isReady(): Boolean = pageImageBase64.isNotBlank() && answerKey.isNotEmpty()
+}
 
 data class ChildProfile(
     val id: String = UUID.randomUUID().toString(),
@@ -53,6 +89,16 @@ data class ChildProfile(
     val soundEnabled: Boolean = true,
     val warningMinutesBeforeLock: Int = 15,
     val cameraCoverLockEnabled: Boolean = true,
+    val breakEnabled: Boolean = true,
+    val breakAfterMinutes: Int = 60,
+    val breakDurationMinutes: Int = 10,
+    val breakMessage: String = "Break time! Drink a glass of water & exercise 5 min before continuing! 💧🤸",
+    val mathRewardEnabled: Boolean = true,
+    val mathRewardMinutes: Int = 10,
+    val mathRewardClaimedDate: String = "",
+    val rewardMode: RewardMode = RewardMode.BOTH,
+    val reviewSheet: ReviewSheet? = null,
+    val latestVoiceAnnouncement: VoiceAnnouncement? = null,
     val faceEmbeddings: List<List<Float>> = emptyList(),
     val blockedPackages: List<String> = emptyList(),
     val allowedPackages: List<String> = emptyList(),
@@ -76,6 +122,11 @@ data class ChildProfile(
         val limitMin = perAppLimitsMinutes[packageName] ?: return false
         val usedSec = effectivePerAppUsedSecondsToday()[packageName] ?: 0L
         return usedSec >= limitMin * 60L
+    }
+
+    fun canClaimMathRewardToday(): Boolean {
+        val today = LocalDate.now().toString()
+        return mathRewardEnabled && mathRewardClaimedDate != today
     }
     fun effectiveUsedSecondsToday(): Long {
         val today = LocalDate.now().toString()
@@ -153,6 +204,7 @@ data class ManagedDevice(
     val isLocked: Boolean = false,
     val remoteForceLock: Boolean = false,
     val currentForegroundApp: String = "",
+    val activeRunningApps: List<String> = emptyList(),
     val batteryPercent: Int = 100,
     val cameraMonitoringActive: Boolean = false,
     val faceRecognitionRequired: Boolean = true,
@@ -177,7 +229,11 @@ enum class ActivityEventType {
     WARNING_SHOWN,
     APP_LIMIT_REACHED,
     CAMERA_COVERED_TAMPER,
-    PERMISSION_TAMPER
+    PERMISSION_TAMPER,
+    SHORT_BREAK_STARTED,
+    SHORT_BREAK_ENDED,
+    VOICE_CALL_SENT,
+    MATH_REWARD_EARNED
 }
 
 data class ActivityLog(

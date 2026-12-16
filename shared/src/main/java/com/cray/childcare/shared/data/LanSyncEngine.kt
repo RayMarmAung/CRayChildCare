@@ -15,8 +15,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -75,6 +75,28 @@ class LanSyncEngine(
     var isConnectedToLanHost: Boolean = false
         private set
 
+    fun getBroadcastAddresses(): List<InetAddress> {
+        val result = mutableListOf<InetAddress>()
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                for (ia in iface.interfaceAddresses) {
+                    val bcast = ia.broadcast
+                    if (bcast is Inet4Address) {
+                        result.add(bcast)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            result.add(InetAddress.getByName("255.255.255.255"))
+        } catch (_: Exception) {
+        }
+        return result.distinctBy { it.hostAddress }
+    }
     fun getLocalWifiIpAddress(): String {
         return try {
             val interfaces = NetworkInterface.getNetworkInterfaces()
@@ -149,12 +171,13 @@ class LanSyncEngine(
                 while (isActive && !sock.isClosed) {
                     val code = familyCodeProvider().trim().uppercase()
                     if (code.isNotBlank()) {
-                        // Broadcast presence to local Wi-Fi subnet
+                        // Broadcast presence to local Wi-Fi subnet(s) and global broadcast
                         val msg = "$BEACON_PREFIX$code|$HTTP_PORT".toByteArray(Charsets.UTF_8)
-                        try {
-                            val bcast = DatagramPacket(msg, msg.size, InetAddress.getByName("255.255.255.255"), UDP_PORT)
-                            sock.send(bcast)
-                        } catch (_: Exception) {
+                        for (bcastAddr in getBroadcastAddresses()) {
+                            try {
+                                sock.send(DatagramPacket(msg, msg.size, bcastAddr, UDP_PORT))
+                            } catch (_: Exception) {
+                            }
                         }
                     }
 
@@ -188,52 +211,9 @@ class LanSyncEngine(
         stop()
         acquireMulticastLock()
 
-        // 1. Discover Admin IP via UDP beacon + active DISCOVER probe
+        // 1. Discover Admin IP via active UDP DISCOVER probe from ephemeral port (avoids port conflicts!)
         beaconJob = scope.launch {
-            try {
-                val sock = DatagramSocket(UDP_PORT)
-                sock.broadcast = true
-                sock.soTimeout = 2500
-                udpSocket = sock
-                val buf = ByteArray(512)
-
-                while (isActive && !sock.isClosed) {
-                    val code = familyCodeProvider().trim().uppercase()
-                    val manual = manualHostIpProvider().trim()
-                    if (manual.isNotBlank()) {
-                        discoveredAdminHost = manual
-                    }
-                    if (code.isNotBlank()) {
-                        // Send active DISCOVER probe to Wi-Fi broadcast
-                        try {
-                            val probe = "$DISCOVER_PREFIX$code".toByteArray(Charsets.UTF_8)
-                            sock.send(DatagramPacket(probe, probe.size, InetAddress.getByName("255.255.255.255"), UDP_PORT))
-                        } catch (_: Exception) {
-                        }
-                        try {
-                            val rx = DatagramPacket(buf, buf.size)
-                            sock.receive(rx)
-                            val text = String(rx.data, 0, rx.length, Charsets.UTF_8).trim()
-                            if (text.startsWith(BEACON_PREFIX)) {
-                                val parts = text.removePrefix(BEACON_PREFIX).split("|")
-                                if (parts.isNotEmpty() && parts[0].equals(code, ignoreCase = true)) {
-                                    val ip = rx.address.hostAddress
-                                    if (!ip.isNullOrBlank()) {
-                                        discoveredAdminHost = ip
-                                    }
-                                }
-                            }
-                        } catch (_: Exception) {
-                        }
-                    } else {
-                        delay(2000L)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Child UDP listener fallback (ephemeral port): ${e.message}")
-                // Fallback if port 48292 is busy: probe from ephemeral port
-                runChildEphemeralProbeLoop(familyCodeProvider, manualHostIpProvider)
-            }
+            runChildEphemeralProbeLoop(familyCodeProvider, manualHostIpProvider)
         }
 
         // 2. Poll Admin HTTP server every 2 seconds for instant lock/unlock/text/rules sync
@@ -275,7 +255,12 @@ class LanSyncEngine(
                 if (code.isNotBlank()) {
                     try {
                         val probe = "$DISCOVER_PREFIX$code".toByteArray(Charsets.UTF_8)
-                        sock.send(DatagramPacket(probe, probe.size, InetAddress.getByName("255.255.255.255"), UDP_PORT))
+                        for (bcastAddr in getBroadcastAddresses()) {
+                            try {
+                                sock.send(DatagramPacket(probe, probe.size, bcastAddr, UDP_PORT))
+                            } catch (_: Exception) {
+                            }
+                        }
                         val rx = DatagramPacket(buf, buf.size)
                         sock.receive(rx)
                         val text = String(rx.data, 0, rx.length, Charsets.UTF_8).trim()
@@ -320,7 +305,7 @@ class LanSyncEngine(
                 readTimeout = 2500
             }
             val code = conn.responseCode
-            val body = if (code == 200) conn.inputStream.bufferedReader().use { it.readText() } else null
+            val body = if (code == 200) conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() } else null
             conn.disconnect()
             if (body != null) gson.fromJson(body, LanSyncSnapshot::class.java) else null
         } catch (_: Exception) {
@@ -359,8 +344,8 @@ class LanSyncEngine(
         socket.use { s ->
             try {
                 s.soTimeout = 3000
-                val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
-                val requestLine = reader.readLine() ?: return
+                val input = BufferedInputStream(s.getInputStream())
+                val requestLine = readHttpLine(input) ?: return
                 val parts = requestLine.split(" ")
                 if (parts.size < 2) return
                 val method = parts[0]
@@ -368,7 +353,7 @@ class LanSyncEngine(
 
                 var contentLength = 0
                 while (true) {
-                    val line = reader.readLine() ?: break
+                    val line = readHttpLine(input) ?: break
                     if (line.isEmpty()) break
                     if (line.startsWith("Content-Length:", ignoreCase = true)) {
                         contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
@@ -382,15 +367,17 @@ class LanSyncEngine(
                     return
                 }
 
+                // Read exact UTF-8 byte length (Content-Length is in BYTES, not UTF-16 chars!)
+                // This ensures Myanmar Unicode, emojis, and all multi-byte scripts never hang or truncate.
                 val body = if (contentLength > 0) {
-                    val chars = CharArray(contentLength)
+                    val buf = ByteArray(contentLength)
                     var read = 0
                     while (read < contentLength) {
-                        val n = reader.read(chars, read, contentLength - read)
+                        val n = input.read(buf, read, contentLength - read)
                         if (n <= 0) break
                         read += n
                     }
-                    String(chars, 0, read)
+                    String(buf, 0, read, Charsets.UTF_8)
                 } else ""
 
                 val route = fullPath.substringBefore("?")
@@ -424,6 +411,24 @@ class LanSyncEngine(
                 }
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun readHttpLine(input: BufferedInputStream): String? {
+        val baos = ByteArrayOutputStream()
+        var prev = -1
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (baos.size() == 0) null else baos.toString("UTF-8")
+            }
+            if (b == '\n'.code) {
+                val bytes = baos.toByteArray()
+                val len = if (prev == '\r'.code && bytes.isNotEmpty()) bytes.size - 1 else bytes.size
+                return String(bytes, 0, len, Charsets.UTF_8)
+            }
+            baos.write(b)
+            prev = b
         }
     }
 
