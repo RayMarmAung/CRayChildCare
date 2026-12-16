@@ -255,6 +255,10 @@ private fun ChildDaemonSetupRoot() {
     }
     val hasUsageStats = remember(permissionRefreshTick) { hasUsageAccessPermission(context) }
     val hasAccessibility = remember(permissionRefreshTick) { ChildLockAccessibilityService.isRunning }
+    val hasBatteryUnrestricted = remember(permissionRefreshTick) {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+    }
     val hasDeviceAdmin = remember(permissionRefreshTick) { isDeviceAdminActive(context) }
 
     Scaffold(
@@ -505,6 +509,18 @@ private fun ChildDaemonSetupRoot() {
                     }
                     PermissionRow("Accessibility Guard (Block Prohibited Apps)", hasAccessibility) {
                         context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }
+                    PermissionRow("Battery Unrestricted (Stay Online Screen-Off)", hasBatteryUnrestricted) {
+                        try {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    Uri.parse("package:${context.packageName}")
+                                )
+                            )
+                        } catch (_: Exception) {
+                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }
                     }
                 }
             }

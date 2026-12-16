@@ -409,14 +409,74 @@ class CRayChildCareEndToEndTest {
         // Multi-device simultaneous usage deduplication (using 2 tablets at same time = 1x wall-clock!)
         val zone = java.time.ZoneId.systemDefault()
         val baseMs = LocalDate.now(zone).atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
-        // Tablet 1 used 10:00 -> 10:10 (600s)
-        val tab1Bits = DailyTimeSlots.markRange(ByteArray(DailyTimeSlots.RAW_BYTES), baseMs, baseMs + 595_000L, zone)
+        // 1. Tablet 1 used 10:00 -> 10:35 (2100s = 35m)
+        val tab1Bits = DailyTimeSlots.markRange(ByteArray(DailyTimeSlots.RAW_BYTES), baseMs, baseMs + 2_095_000L, zone)
         val tab1Enc = DailyTimeSlots.encode(tab1Bits)
-        // Tablet 2 used simultaneously 10:00 -> 10:10 (overlap!) AND 10:10 -> 10:25 (+900s non-overlapping)
-        val tab2Bits = DailyTimeSlots.markRange(ByteArray(DailyTimeSlots.RAW_BYTES), baseMs, baseMs + 1_495_000L, zone)
+        assertEquals(2100L, DailyTimeSlots.countSecondsFromEncoded(tab1Enc))
+
+        // 2. Tablet 2 used simultaneously 10:25 -> 10:35 (10m overlap!) + sequentially 10:35 -> 11:00 (+25m)
+        val tab2Start = baseMs + 1_500_000L // 10:25
+        val tab2End = baseMs + 3_595_000L   // 10:59:55 -> 11:00
+        val tab2Bits = DailyTimeSlots.markRange(ByteArray(DailyTimeSlots.RAW_BYTES), tab2Start, tab2End, zone)
         val tab2Enc = DailyTimeSlots.encode(tab2Bits)
-        val unionEnc = DailyTimeSlots.unionEncoded(listOf(tab1Enc, tab2Enc))
-        assertEquals(1500L, DailyTimeSlots.countSecondsFromEncoded(unionEnc)) // 25m exact, NOT 35m!
+        assertEquals(2100L, DailyTimeSlots.countSecondsFromEncoded(tab2Enc)) // 35m on Tablet 2 alone
+
+        // 3. Shared across both tablets (Tablet 1 | Tablet 2): 10:00 -> 11:00 = EXACT 60m (3600s), NOT 70m!
+        val sharedOnTab2 = DailyTimeSlots.unionEncoded(listOf(tab1Enc, tab2Enc))
+        assertEquals(3600L, DailyTimeSlots.countSecondsFromEncoded(sharedOnTab2))
+
+        // 4. Both tablets report combined slots to CRayAdmin -> idempotent (still EXACT 3600s, zero double-count!)
+        val adminMerged = DailyTimeSlots.unionEncoded(listOf(tab1Enc, sharedOnTab2, sharedOnTab2))
+        assertEquals(3600L, DailyTimeSlots.countSecondsFromEncoded(adminMerged))
+
+        // 5. Child profile hits Time's Up at 60m limit automatically!
+        val daughter = ChildProfile(
+            name = "Daughter",
+            dailyLimitMinutes = 60,
+            usedSecondsToday = DailyTimeSlots.countSecondsFromEncoded(sharedOnTab2),
+            bedtimeEnabled = false,
+            lastUpdatedDate = LocalDate.now(zone).toString()
+        )
+        assertTrue(daughter.shouldLockNow())
+        assertEquals(LockReason.TIME_UP, daughter.currentLockReason())
+
+        // 6. Dynamic Mon-Sun daily limits (e.g. Mon=60m, Sat=180m)
+        val dynamicChild = daughter.copy(
+            dailyLimitMinutes = 60,
+            perDayLimitMinutes = mapOf("MON" to 60, "SAT" to 180, "SUN" to 150)
+        )
+        assertEquals(60, dynamicChild.effectiveDailyLimitMinutes(LocalDate.of(2026, 12, 14))) // Monday
+        assertEquals(180, dynamicChild.effectiveDailyLimitMinutes(LocalDate.of(2026, 12, 19))) // Saturday
+        assertEquals(150, dynamicChild.effectiveDailyLimitMinutes(LocalDate.of(2026, 12, 20))) // Sunday
+        assertEquals(60, dynamicChild.effectiveDailyLimitMinutes(LocalDate.of(2026, 12, 16))) // Wednesday fallback
+
+        // 7. Allowed Time Windows (e.g. 7 AM - 10 AM, 12 PM - 5 PM)
+        val windowedChild = dynamicChild.copy(
+            allowedTimeWindowsEnabled = true,
+            allowedTimeWindows = listOf(
+                com.cray.childcare.shared.model.AllowedTimeWindow(7, 0, 10, 0),
+                com.cray.childcare.shared.model.AllowedTimeWindow(12, 0, 17, 0)
+            )
+        )
+        assertFalse(windowedChild.isOutsideAllowedWindows(LocalTime.of(8, 30)))  // Inside 7 AM - 10 AM
+        assertTrue(windowedChild.isOutsideAllowedWindows(LocalTime.of(10, 30)))  // Outside (gap 10 AM - 12 PM)
+        assertFalse(windowedChild.isOutsideAllowedWindows(LocalTime.of(12, 0)))  // Inside 12 PM - 5 PM
+        assertTrue(windowedChild.isOutsideAllowedWindows(LocalTime.of(17, 0)))   // Outside at 5 PM!
+
+        // 8. Weekend vs School-Night Bedtime (School 21:00-07:00, Weekend Fri/Sat 22:00-08:00)
+        val wkndBedChild = dynamicChild.copy(
+            bedtimeEnabled = true,
+            bedtimeStartHour = 21,
+            bedtimeEndHour = 7,
+            weekendBedtimeEnabled = true,
+            weekendBedtimeStartHour = 22,
+            weekendBedtimeEndHour = 8
+        )
+        assertTrue(wkndBedChild.isBedtimeNow(LocalTime.of(21, 30), LocalDate.of(2026, 12, 16)))  // Wed 9:30 PM -> Bedtime
+        assertFalse(wkndBedChild.isBedtimeNow(LocalTime.of(21, 30), LocalDate.of(2026, 12, 18))) // Fri 9:30 PM -> Still awake!
+        assertTrue(wkndBedChild.isBedtimeNow(LocalTime.of(22, 15), LocalDate.of(2026, 12, 18)))  // Fri 10:15 PM -> Bedtime
+        assertTrue(wkndBedChild.isBedtimeNow(LocalTime.of(7, 30), LocalDate.of(2026, 12, 19)))   // Sat 7:30 AM -> Still sleeping!
+        assertFalse(wkndBedChild.isBedtimeNow(LocalTime.of(8, 0), LocalDate.of(2026, 12, 19)))   // Sat 8:00 AM -> Auto-unlocked!
 
         // Vocabulary with minor spelling typo
         assertTrue(com.cray.childcare.shared.ui.AnswerMatcher.isAnswerCorrect("photosinthesis", "photosynthesis"))

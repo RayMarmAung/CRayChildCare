@@ -21,8 +21,8 @@ android {
         applicationId = "com.cray.childcare.admin"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "1.2.0"
     }
 
     signingConfigs {
@@ -66,6 +66,7 @@ dependencies {
     implementation(project(":shared"))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.navigation.compose)
+    implementation("androidx.biometric:biometric:1.1.0")
 }
 
 if (file("google-services.json").exists()) {

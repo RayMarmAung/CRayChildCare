@@ -21,20 +21,50 @@ import kotlin.random.Random
 object MockingSoundPlayer {
 
     private const val SAMPLE_RATE = 22050
+    private val recentSoundIds = ArrayDeque<Int>(5)
+
+    private fun pickNextSoundId(style: MockingStyle): Int {
+        // Total 17 distinct funny cartoon sounds:
+        // 0..8 = character signature sounds, 9..16 = extra hilarious cartoon effects!
+        val signatureId = style.ordinal
+        val allIds = (0..16).toList()
+        val candidates = synchronized(recentSoundIds) {
+            val fresh = allIds.filter { it !in recentSoundIds }
+            val chosen = if (recentSoundIds.isEmpty()) {
+                signatureId
+            } else if (fresh.isNotEmpty()) {
+                fresh[Random.nextInt(fresh.size)]
+            } else {
+                Random.nextInt(allIds.size)
+            }
+            recentSoundIds.addLast(chosen)
+            while (recentSoundIds.size > 5) recentSoundIds.removeFirst()
+            chosen
+        }
+        return candidates
+    }
 
     fun playFunnyTaunt(style: MockingStyle = MockingStyle.TONGUE_OUT) {
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val pcm = when (style) {
-                    MockingStyle.TONGUE_OUT -> buildNyahNyahGiggleRaspberry()
-                    MockingStyle.SILLY_WINK -> buildSqueakyBubblesGiggle()
-                    MockingStyle.LAUGHING_CLOWN -> buildClownQuackTrombone()
-                    MockingStyle.SLEEPY_OWL -> buildSleepyYawnSnoreOwl()
-                    MockingStyle.COMO_CHICK -> buildComoChickGiggleBoing()
-                    MockingStyle.LARVA_RED -> buildLarvaRedCrazySqueak()
-                    MockingStyle.LARVA_YELLOW -> buildLarvaYellowBlubTrombone()
-                    MockingStyle.CHEEKY_BUNNY -> buildBunnyTripleHopGiggle()
-                    MockingStyle.SILLY_FROG -> buildFrogRibbitBubblesBoing()
+                val pcm = when (pickNextSoundId(style)) {
+                    0 -> buildNyahNyahGiggleRaspberry()
+                    1 -> buildSqueakyBubblesGiggle()
+                    2 -> buildClownQuackTrombone()
+                    3 -> buildSleepyYawnSnoreOwl()
+                    4 -> buildComoChickGiggleBoing()
+                    5 -> buildLarvaRedCrazySqueak()
+                    6 -> buildLarvaYellowBlubTrombone()
+                    7 -> buildBunnyTripleHopGiggle()
+                    8 -> buildFrogRibbitBubblesBoing()
+                    9 -> buildRubberChickenChaos()
+                    10 -> buildCartoonSlipBonk()
+                    11 -> buildWhoopeeCushionToot()
+                    12 -> buildKazooPartyFanfare()
+                    13 -> buildAlienBloopBleep()
+                    14 -> buildPuppySqueakYip()
+                    15 -> buildPinballBoingDing()
+                    else -> buildGigglyDuckParade()
                 }
                 playPcm(pcm)
             } catch (_: Exception) {
@@ -201,6 +231,174 @@ object MockingSoundPlayer {
         parts += synthSilence(30)
         parts += synthBoing(200.0, 680.0, 270)
         return concat(parts)
+    }
+
+    /** 9. Frantic rubber-chicken squawk-squawk-SQUAWK + dizzy slide + chipmunk laugh! */
+    private fun buildRubberChickenChaos(): ShortArray {
+        val parts = mutableListOf<ShortArray>()
+        parts += synthSqueakyToy(460.0, 1480.0, 160)
+        parts += synthSilence(25)
+        parts += synthSqueakyToy(520.0, 1680.0, 180)
+        parts += synthSilence(25)
+        parts += synthSqueakyToy(600.0, 1950.0, 260)
+        parts += synthSilence(30)
+        parts += synthSlideWhistle(1700.0, 320.0, 240)
+        parts += synthSilence(35)
+        parts += synthChipmunkLaugh(pitchScale = 1.2)
+        return concat(parts)
+    }
+
+    /** 10. Classic banana-peel slip whistle UP -> cartoon BONK! -> dizzy wobble -> giggles! */
+    private fun buildCartoonSlipBonk(): ShortArray {
+        val parts = mutableListOf<ShortArray>()
+        parts += synthSlideWhistle(320.0, 1900.0, 260)
+        parts += synthSilence(20)
+        parts += synthCartoonBonk()
+        parts += synthSilence(40)
+        parts += synthBoing(220.0, 620.0, 220)
+        parts += synthSilence(30)
+        parts += synthChipmunkLaugh(pitchScale = 1.08)
+        return concat(parts)
+    }
+
+    /** 11. Silly whoopee-cushion toot-toot-PFFFRRRT + shy squeak + giggles! */
+    private fun buildWhoopeeCushionToot(): ShortArray {
+        val parts = mutableListOf<ShortArray>()
+        parts += synthBigRaspberry(160, baseHz = 92.0)
+        parts += synthSilence(40)
+        parts += synthBigRaspberry(180, baseHz = 78.0)
+        parts += synthSilence(35)
+        parts += synthBigRaspberry(460, baseHz = 66.0)
+        parts += synthSilence(45)
+        parts += synthSqueakyToy(950.0, 1650.0, 130)
+        parts += synthSilence(30)
+        parts += synthChipmunkLaugh()
+        return concat(parts)
+    }
+
+    /** 12. Goofy kazoo party horn "ta-da-da-DAAA!" + bubble pops + big boing! */
+    private fun buildKazooPartyFanfare(): ShortArray {
+        val parts = mutableListOf<ShortArray>()
+        parts += synthNasalNote(523.0, 100)
+        parts += synthSilence(20)
+        parts += synthNasalNote(659.0, 100)
+        parts += synthSilence(20)
+        parts += synthNasalNote(784.0, 110)
+        parts += synthSilence(20)
+        parts += synthNasalNote(1046.0, 260)
+        parts += synthSilence(35)
+        parts += synthBubblePop(420.0, 1400.0, 75)
+        parts += synthSilence(20)
+        parts += synthBubblePop(540.0, 1650.0, 85)
+        parts += synthSilence(30)
+        parts += synthBoing(300.0, 960.0, 250)
+        return concat(parts)
+    }
+
+    /** 13. Goofy cartoon alien warble + laser pew-pew + silly bubble pop! */
+    private fun buildAlienBloopBleep(): ShortArray {
+        val parts = mutableListOf<ShortArray>()
+        parts += synthAlienWarble(340)
+        parts += synthSilence(30)
+        parts += synthSlideWhistle(1850.0, 380.0, 130)
+        parts += synthSilence(25)
+        parts += synthSlideWhistle(1950.0, 420.0, 130)
+        parts += synthSilence(35)
+        parts += synthBubblePop(260.0, 1250.0, 95)
+        parts += synthSilence(30)
+        parts += synthChipmunkLaugh(pitchScale = 1.25)
+        return concat(parts)
+    }
+
+    /** 14. Playful cartoon puppy yip-yip-yip + squeaky ball + happy giggle! */
+    private fun buildPuppySqueakYip(): ShortArray {
+        val parts = mutableListOf<ShortArray>()
+        parts += synthSlideWhistle(580.0, 1280.0, 85)
+        parts += synthSilence(45)
+        parts += synthSlideWhistle(640.0, 1380.0, 85)
+        parts += synthSilence(45)
+        parts += synthSlideWhistle(720.0, 1520.0, 110)
+        parts += synthSilence(40)
+        parts += synthSqueakyToy(880.0, 1750.0, 145)
+        parts += synthSilence(30)
+        parts += synthChipmunkLaugh(pitchScale = 1.15)
+        return concat(parts)
+    }
+
+    /** 15. Rapid pinball boing-boing-boing-BOING + cartoon bell DING! */
+    private fun buildPinballBoingDing(): ShortArray {
+        val parts = mutableListOf<ShortArray>()
+        parts += synthBoing(280.0, 720.0, 125)
+        parts += synthSilence(20)
+        parts += synthBoing(340.0, 860.0, 125)
+        parts += synthSilence(20)
+        parts += synthBoing(420.0, 1020.0, 135)
+        parts += synthSilence(20)
+        parts += synthBoing(500.0, 1240.0, 175)
+        parts += synthSilence(30)
+        parts += synthCartoonBellDing(1568.0, 320)
+        return concat(parts)
+    }
+
+    /** 16. Silly duck parade QUACK-QUACK-QUACK + clown honk + chipmunk laugh! */
+    private fun buildGigglyDuckParade(): ShortArray {
+        val parts = mutableListOf<ShortArray>()
+        parts += synthDuckQuack(125)
+        parts += synthSilence(30)
+        parts += synthDuckQuack(125)
+        parts += synthSilence(30)
+        parts += synthDuckQuack(155)
+        parts += synthSilence(40)
+        parts += synthClownHonk(310.0, 155)
+        parts += synthSilence(35)
+        parts += synthChipmunkLaugh(pitchScale = 1.1)
+        return concat(parts)
+    }
+
+    /** Hollow wooden cartoon BONK! */
+    private fun synthCartoonBonk(): ShortArray {
+        val count = (SAMPLE_RATE * 165) / 1000
+        val out = ShortArray(count)
+        var phase = 0.0
+        for (i in 0 until count) {
+            val p = i.toDouble() / count
+            val freq = 420.0 * exp(-5.0 * p) + 115.0
+            phase += 2.0 * PI * freq / SAMPLE_RATE
+            val wave = sin(phase) + 0.45 * sin(phase * 2.3)
+            val env = exp(-8.5 * p)
+            out[i] = (wave * env * 31000).toInt().coerceIn(-32767, 32767).toShort()
+        }
+        return out
+    }
+
+    /** Wobbly cartoon alien "woo-wee-woo-wee!" */
+    private fun synthAlienWarble(durationMs: Int): ShortArray {
+        val count = (SAMPLE_RATE * durationMs) / 1000
+        val out = ShortArray(count)
+        var phase = 0.0
+        for (i in 0 until count) {
+            val t = i.toDouble() / SAMPLE_RATE
+            val freq = 760.0 + 340.0 * sin(2.0 * PI * 14.0 * t)
+            phase += 2.0 * PI * freq / SAMPLE_RATE
+            val wave = 0.7 * sin(phase) + 0.3 * sin(phase * 2.0)
+            val env = envelope(i, count)
+            out[i] = (wave * env * 29500).toInt().coerceIn(-32767, 32767).toShort()
+        }
+        return out
+    }
+
+    /** Bright cartoon bell DING! */
+    private fun synthCartoonBellDing(freq: Double, durationMs: Int): ShortArray {
+        val count = (SAMPLE_RATE * durationMs) / 1000
+        val out = ShortArray(count)
+        for (i in 0 until count) {
+            val t = i.toDouble() / SAMPLE_RATE
+            val p = i.toDouble() / count
+            val wave = 0.65 * sin(2.0 * PI * freq * t) + 0.35 * sin(2.0 * PI * freq * 2.756 * t)
+            val env = exp(-6.0 * p)
+            out[i] = (wave * env * 30500).toInt().coerceIn(-32767, 32767).toShort()
+        }
+        return out
     }
 
     /** High-pitched bouncy cartoon chipmunk/minion giggle "he-he-he-ha-ha-hee!" */

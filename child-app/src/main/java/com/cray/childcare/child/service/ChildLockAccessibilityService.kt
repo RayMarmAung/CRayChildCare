@@ -15,6 +15,9 @@ class ChildLockAccessibilityService : AccessibilityService() {
         var isDeviceLocked: Boolean = false
 
         @Volatile
+        var instance: ChildLockAccessibilityService? = null
+
+        @Volatile
         var isRunning: Boolean = false
 
         @Volatile
@@ -64,6 +67,7 @@ class ChildLockAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        instance = this
         isRunning = true
     }
 
@@ -76,9 +80,14 @@ class ChildLockAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName) return
 
-        // Track live foreground app (ignore transient system UI / keyboard overlays)
-        if (pkg != "com.android.systemui" &&
-            !pkg.contains("inputmethod") &&
+        // Track live foreground app (ignore transient system UI / gesture / keyboard overlays)
+        val lowerPkg = pkg.lowercase()
+        if (lowerPkg != "com.android.systemui" &&
+            !lowerPkg.contains("inputmethod") &&
+            !lowerPkg.contains("keyboard") &&
+            !lowerPkg.contains("gesture") &&
+            !lowerPkg.contains("navibar") &&
+            !lowerPkg.contains("touchassistant") &&
             pkg != currentForegroundPackage
         ) {
             currentForegroundPackage = pkg

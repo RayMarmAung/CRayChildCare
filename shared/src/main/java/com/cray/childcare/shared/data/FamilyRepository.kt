@@ -6,6 +6,8 @@ import com.cray.childcare.shared.model.ActivityEventType
 import com.cray.childcare.shared.model.ActivityLog
 import com.cray.childcare.shared.model.ChildProfile
 import com.cray.childcare.shared.model.DailyTimeSlots
+import com.cray.childcare.shared.model.DeviceCommandType
+import com.cray.childcare.shared.model.DeviceRemoteCommand
 import com.cray.childcare.shared.model.FamilySettings
 import com.cray.childcare.shared.model.InstalledAppInfo
 import com.cray.childcare.shared.model.LockWallpaper
@@ -13,6 +15,7 @@ import com.cray.childcare.shared.model.ManagedDevice
 import com.cray.childcare.shared.model.MockingStyle
 import com.cray.childcare.shared.model.ReviewSheet
 import com.cray.childcare.shared.model.RewardMode
+import com.cray.childcare.shared.model.SystemAppFilter
 import com.cray.childcare.shared.model.VoiceAnnouncement
 import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FieldValue
@@ -22,15 +25,28 @@ import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.UUID
+
+data class InstantActionEvent(
+    val commandId: String,
+    val action: String,
+    val targetId: String,
+    val payload: String = ""
+)
 
 /**
  * Real-time sync repository backed by Firebase Firestore when google-services.json is present,
@@ -59,15 +75,26 @@ class FamilyRepository(
         private const val KEY_LOCAL_DEVICE_USAGE_DATE = "local_device_usage_date"
         private const val KEY_LOCAL_DEVICE_USAGE_MAP = "local_device_usage_map_json"
         private const val KEY_LOCAL_DEVICE_SLOTS_MAP = "local_device_slots_map_json"
+        private const val KEY_PEER_DEVICE_SLOTS_MAP = "peer_device_slots_map_json"
+        private const val KEY_APPLIED_RESET_MAP = "applied_child_reset_ms_json"
+        private const val KEY_ADMIN_APP_LOCK_ENABLED = "admin_app_lock_enabled"
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val gson = Gson()
     private val lanSync = LanSyncEngine(context, isAdminHost)
     private val cloudRestSync = CloudRestSyncEngine()
+    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _instantAction = MutableSharedFlow<InstantActionEvent>(extraBufferCapacity = 16)
+    val instantAction: SharedFlow<InstantActionEvent> = _instantAction.asSharedFlow()
 
     @Volatile
     private var localAdminUpdatedAt: Long = prefs.getLong(KEY_ADMIN_UPDATED_AT, 0L)
+
+    /** Highest adminUpdatedAt received on CRayChild so a stale peer Admin never reverts a newer Lock/Unlock! */
+    @Volatile
+    private var lastAppliedAdminUpdatedAt: Long = 0L
 
     /** Offline-resilient buffer of unsent usage seconds per child (childId -> (pendingSec, lastFgPkg)). */
     private val pendingLanTimeDeltas = ConcurrentHashMap<String, Pair<Long, String>>()
@@ -165,6 +192,12 @@ class FamilyRepository(
         prefs.edit().putBoolean(KEY_WIFI_ONLY_MODE, enabled).apply()
     }
 
+    fun isAdminAppLockEnabled(): Boolean = prefs.getBoolean(KEY_ADMIN_APP_LOCK_ENABLED, false)
+
+    fun setAdminAppLockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ADMIN_APP_LOCK_ENABLED, enabled).apply()
+    }
+
     private fun activeCloudUrl(): String {
         return if (isWifiOnlyMode()) "" else getSavedCloudSyncUrl()
     }
@@ -201,7 +234,82 @@ class FamilyRepository(
                 .putString(KEY_LOCAL_DEVICE_USAGE_DATE, today)
                 .putString(KEY_LOCAL_DEVICE_USAGE_MAP, "{}")
                 .putString(KEY_LOCAL_DEVICE_SLOTS_MAP, "{}")
+                .putString(KEY_PEER_DEVICE_SLOTS_MAP, "{}")
                 .apply()
+        }
+    }
+
+    /**
+     * Merges a peer child tablet's 5-second slot bitset received directly over Wi-Fi UDP
+     * so 2+ tablets share the exact combined "Shared Today" usage even if all Admin phones are locked/off!
+     */
+    private fun mergePeerChildTabletSlots(date: String, childId: String, peerEncodedSlots: String) {
+        if (isAdminHost || childId.isBlank() || peerEncodedSlots.isBlank()) return
+        val today = LocalDate.now().toString()
+        if (date != today) return
+        ensureLocalDeviceUsageDateIsToday()
+
+        val peerMap = getPeerChildSlotBitsToday().toMutableMap()
+        val existingPeer = peerMap[childId]
+        val unionPeer = if (existingPeer.isNullOrBlank()) {
+            peerEncodedSlots
+        } else {
+            DailyTimeSlots.unionEncoded(listOf(existingPeer, peerEncodedSlots))
+        }
+        peerMap[childId] = unionPeer
+        prefs.edit().putString(KEY_PEER_DEVICE_SLOTS_MAP, gson.toJson(peerMap)).apply()
+
+        // Immediately reflect the combined shared usage in _children so Time's Up locks right away!
+        val combinedSec = getSharedUsedSecondsForChildToday(childId)
+        val current = _children.value.find { it.id == childId } ?: return
+        val curSec = if (current.lastUpdatedDate == today) current.usedSecondsToday else 0L
+        if (combinedSec > curSec) {
+            val updated = current.copy(usedSecondsToday = combinedSec, lastUpdatedDate = today)
+            _children.value = (_children.value.filterNot { it.id == updated.id } + updated)
+                .sortedBy { it.name.lowercase() }
+            saveLocalChildren()
+        }
+    }
+
+    private fun getPeerChildSlotBitsToday(): Map<String, String> {
+        ensureLocalDeviceUsageDateIsToday()
+        val json = prefs.getString(KEY_PEER_DEVICE_SLOTS_MAP, null) ?: return emptyMap()
+        val type = object : TypeToken<Map<String, String>>() {}.type
+        return runCatching<Map<String, String>> { gson.fromJson(json, type) }.getOrDefault(emptyMap())
+    }
+
+    /**
+     * Returns this child's exact deduplicated Shared Today seconds across THIS tablet + ALL peer tablets
+     * on Wi-Fi (simultaneous use on 2 tablets counted only once!).
+     */
+    fun getSharedUsedSecondsForChildToday(childId: String): Long {
+        if (childId.isBlank()) return 0L
+        val ownSlots = getLocalDeviceSlotBitsByChildToday()[childId]
+        val peerSlots = getPeerChildSlotBitsToday()[childId]
+        val list = listOfNotNull(ownSlots, peerSlots).filter { it.isNotBlank() }
+        if (list.isEmpty()) return getLocalDeviceUsageByChildToday()[childId] ?: 0L
+        val union = DailyTimeSlots.unionEncoded(list)
+        return DailyTimeSlots.countSecondsFromEncoded(union)
+    }
+
+    /**
+     * Returns the bitwise-OR union of THIS tablet's slots + all peer tablets' slots per child today.
+     * Sent in every heartbeat so even if Tablet 1 is powered off, Tablet 2 still reports the full
+     * combined Shared Today usage to CRayAdmin (and bitwise-OR is 100% idempotent — zero double counting!).
+     */
+    fun getCombinedSharedSlotBitsByChildToday(): Map<String, String> {
+        val own = getLocalDeviceSlotBitsByChildToday()
+        val peer = getPeerChildSlotBitsToday()
+        return mergeSlotBitMaps(own, peer)
+    }
+
+    fun getCombinedSharedUsageByChildToday(): Map<String, Long> {
+        val combinedSlots = getCombinedSharedSlotBitsByChildToday()
+        val ownSec = getLocalDeviceUsageByChildToday()
+        val keys = combinedSlots.keys + ownSec.keys
+        return keys.associateWith { cid ->
+            val slotSec = combinedSlots[cid]?.let { DailyTimeSlots.countSecondsFromEncoded(it) } ?: 0L
+            maxOf(slotSec, ownSec[cid] ?: 0L)
         }
     }
 
@@ -237,6 +345,115 @@ class FamilyRepository(
             }
         }
         return out
+    }
+
+    /** Clears this child tablet's disk-persisted slots when Parent taps "Reset Today" in CRayAdmin! */
+    private fun applyChildUsageResetIfNeeded(childId: String, resetAtMs: Long) {
+        if (isAdminHost || childId.isBlank() || resetAtMs <= 0L) return
+        val mapJson = prefs.getString(KEY_APPLIED_RESET_MAP, null)
+        val type = object : TypeToken<MutableMap<String, Long>>() {}.type
+        val appliedMap: MutableMap<String, Long> = if (mapJson != null) {
+            runCatching<MutableMap<String, Long>> { gson.fromJson(mapJson, type) }.getOrDefault(mutableMapOf())
+        } else mutableMapOf()
+
+        val lastApplied = appliedMap[childId] ?: 0L
+        if (resetAtMs <= lastApplied) return
+
+        appliedMap[childId] = resetAtMs
+        pendingLanTimeDeltas.remove(childId)
+
+        val ownSlots = getLocalDeviceSlotBitsByChildToday().toMutableMap().apply { remove(childId) }
+        val ownSec = getLocalDeviceUsageByChildToday().toMutableMap().apply { remove(childId) }
+        val peerSlots = getPeerChildSlotBitsToday().toMutableMap().apply { remove(childId) }
+
+        prefs.edit()
+            .putString(KEY_APPLIED_RESET_MAP, gson.toJson(appliedMap))
+            .putString(KEY_LOCAL_DEVICE_SLOTS_MAP, gson.toJson(ownSlots))
+            .putString(KEY_LOCAL_DEVICE_USAGE_MAP, gson.toJson(ownSec))
+            .putString(KEY_PEER_DEVICE_SLOTS_MAP, gson.toJson(peerSlots))
+            .apply()
+    }
+
+    /** Parent one-tap reset of a child's today usage back to 0m across all devices! */
+    suspend fun resetChildUsageToday(child: ChildProfile) {
+        val today = LocalDate.now().toString()
+        val now = System.currentTimeMillis()
+        // Clear this child's slot bitsets from all tracked devices on Admin so old slots don't immediately re-add
+        val cleanedDevices = _devices.value.map { dev ->
+            if (dev.dailyUsedSecondsByChild.containsKey(child.id) || dev.dailySlotBitsByChild.containsKey(child.id)) {
+                dev.copy(
+                    dailyUsedSecondsByChild = dev.dailyUsedSecondsByChild - child.id,
+                    dailySlotBitsByChild = dev.dailySlotBitsByChild - child.id
+                )
+            } else dev
+        }
+        _devices.value = cleanedDevices
+        saveLocalDevices()
+
+        val history = child.dailyHistoryMinutes.toMutableMap().apply { put(today, 0) }
+        val resetChild = child.copy(
+            usedSecondsToday = 0L,
+            bonusMinutesToday = 0,
+            perAppUsedSecondsToday = emptyMap(),
+            topAppsSecondsToday = emptyMap(),
+            dailyHistoryMinutes = history,
+            forceLocked = false,
+            lastUpdatedDate = today,
+            usageResetAtMs = now
+        )
+        saveChild(resetChild)
+        logActivity(
+            ActivityLog(
+                childId = child.id,
+                childName = child.name,
+                deviceId = getOrCreateDeviceId(),
+                deviceName = "CRayAdmin",
+                eventType = ActivityEventType.BONUS_TIME_ADDED,
+                message = "Parent reset ${child.name}'s today usage back to 0m"
+            )
+        )
+    }
+
+    /** Star / Chore Rewards: award +1 star for chores or good behavior! */
+    suspend fun awardStar(child: ChildProfile, reason: String) {
+        val updated = child.copy(starsBalance = (child.starsBalance + 1).coerceAtMost(999))
+        saveChild(updated)
+        logActivity(
+            ActivityLog(
+                childId = child.id,
+                childName = child.name,
+                deviceId = getOrCreateDeviceId(),
+                deviceName = "CRayAdmin",
+                eventType = ActivityEventType.BONUS_TIME_ADDED,
+                message = "⭐ Awarded +1 star to ${child.name}: ${reason.ifBlank { "Great job!" }}"
+            )
+        )
+    }
+
+    /** Star / Chore Rewards: redeem 1 star for +minutesPerStar bonus screen time & unlock! */
+    suspend fun redeemStarForBonusTime(child: ChildProfile): Boolean {
+        if (child.starsBalance <= 0) return false
+        val bonus = child.minutesPerStar.coerceIn(5, 30)
+        val today = LocalDate.now().toString()
+        val currentBonus = if (child.lastUpdatedDate == today) child.bonusMinutesToday else 0
+        val updated = child.copy(
+            starsBalance = (child.starsBalance - 1).coerceAtLeast(0),
+            bonusMinutesToday = currentBonus + bonus,
+            forceLocked = false,
+            lastUpdatedDate = today
+        )
+        saveChild(updated)
+        logActivity(
+            ActivityLog(
+                childId = child.id,
+                childName = child.name,
+                deviceId = getOrCreateDeviceId(),
+                deviceName = "CRayAdmin",
+                eventType = ActivityEventType.BONUS_TIME_ADDED,
+                message = "⭐ Redeemed 1 star for +${bonus}m bonus time for ${child.name}!"
+            )
+        )
+        return true
     }
 
     fun getDiscoveredAdminIp(): String = lanSync.getDiscoveredAdminHostsSummary(getSavedAdminHostIp())
@@ -422,7 +639,7 @@ class FamilyRepository(
                     )
                 }
             }
-            _devices.value = existingById.values.sortedByDescending { it.lastSeenTimestamp }
+            _devices.value = existingById.values.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
             saveLocalDevices()
             recalculateSharedChildTotalsFromDevices()
         }
@@ -501,6 +718,9 @@ class FamilyRepository(
                     },
                     onChildVoiceReply = { req ->
                         applyIncomingChildVoiceReplyOnAdmin(req.childId, req.reply)
+                    },
+                    onDeviceLockAck = { devId, locked ->
+                        applyInstantDeviceLockAckOnAdmin(devId, locked)
                     }
                 )
                 _lanConnected.value = true
@@ -511,30 +731,54 @@ class FamilyRepository(
                 lanSync.startChildClient(
                     familyCodeProvider = { getSavedFamilyCode() },
                     manualHostIpProvider = { getSavedAdminHostIp() },
+                    selfDeviceIdProvider = { getOrCreateDeviceId() },
+                    localSlotsProvider = {
+                        LocalDate.now().toString() to getCombinedSharedSlotBitsByChildToday()
+                    },
+                    onPeerChildSlotsReceived = { _, date, childId, encodedSlots ->
+                        mergePeerChildTabletSlots(date, childId, encodedSlots)
+                    },
+                    onInstantActionReceived = { commandId, action, targetId, payload ->
+                        _instantAction.tryEmit(InstantActionEvent(commandId, action, targetId, payload))
+                    },
                     onSnapshotReceived = { snap ->
                         _lanConnected.value = true
                         if (activeCloudUrl().isBlank()) {
                             _syncStatusMessage.value = "Wi-Fi Only Mode • Connected to CRayAdmin (${getDiscoveredAdminIp()})"
                         }
+                        // Ignore stale older snapshots from a 2nd Admin phone that hasn't caught up yet!
+                        if (snap.adminUpdatedAt > 0L && snap.adminUpdatedAt < lastAppliedAdminUpdatedAt) {
+                            return@startChildClient
+                        }
+                        val isSameVersion = snap.adminUpdatedAt > 0L && snap.adminUpdatedAt == lastAppliedAdminUpdatedAt
+                        if (snap.adminUpdatedAt > lastAppliedAdminUpdatedAt) {
+                            lastAppliedAdminUpdatedAt = snap.adminUpdatedAt
+                        }
+                        // Skip redundant heavy disk writes when nothing changed on Admin since last poll!
+                        if (isSameVersion && _children.value.isNotEmpty()) {
+                            flushPendingLanTimeDeltas(getSavedFamilyCode())
+                            return@startChildClient
+                        }
                         _settings.value = snap.settings
-                        // Preserve this child device's disk-persisted daily usage seconds + any pending deltas
-                        // so a stale Admin snapshot NEVER erases time already counted on this tablet!
+                        // Preserve this child device's + peer tablets' disk-persisted daily usage slots
+                        // so a stale Admin snapshot NEVER erases time already counted on any tablet!
                         val todayStr = LocalDate.now().toString()
-                        val localDeviceTotals = getLocalDeviceUsageByChildToday()
                         val mergedForChild = snap.children.map { sc ->
-                            val localDevSec = localDeviceTotals[sc.id] ?: 0L
+                            // Apply Parent's "Reset Today" command immediately before merging local slots!
+                            applyChildUsageResetIfNeeded(sc.id, sc.usageResetAtMs)
+                            val sharedLocalSec = getSharedUsedSecondsForChildToday(sc.id)
                             val pending = pendingLanTimeDeltas[sc.id]?.first ?: 0L
                             if (sc.lastUpdatedDate == todayStr) {
-                                val effectiveSec = maxOf(sc.usedSecondsToday + pending, localDevSec)
+                                val effectiveSec = maxOf(sc.usedSecondsToday + pending, sharedLocalSec)
                                 sc.copy(usedSecondsToday = effectiveSec)
-                            } else if (localDevSec > 0L) {
-                                sc.copy(usedSecondsToday = localDevSec, lastUpdatedDate = todayStr)
+                            } else if (sharedLocalSec > 0L) {
+                                sc.copy(usedSecondsToday = sharedLocalSec, lastUpdatedDate = todayStr)
                             } else {
                                 sc
                             }
                         }.sortedBy { it.name.lowercase() }
                         _children.value = mergedForChild
-                        _devices.value = snap.devices.sortedByDescending { it.lastSeenTimestamp }
+                        _devices.value = snap.devices.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
                         _logs.value = snap.logs
                         prefs.edit().putString(KEY_LOCAL_SETTINGS, gson.toJson(snap.settings)).apply()
                         saveLocalChildren()
@@ -630,7 +874,8 @@ class FamilyRepository(
                                 textMessage = m["textMessage"] as? String ?: "",
                                 audioPcmGzipBase64 = m["audioPcmGzipBase64"] as? String ?: "",
                                 sampleRate = (m["sampleRate"] as? Number)?.toInt() ?: 8000,
-                                timestamp = (m["timestamp"] as? Number)?.toLong() ?: 0L
+                                timestamp = (m["timestamp"] as? Number)?.toLong() ?: 0L,
+                                targetDeviceId = m["targetDeviceId"] as? String ?: ""
                             )
                         },
                         faceEmbeddings = embeddings,
@@ -712,7 +957,7 @@ class FamilyRepository(
                     null
                 }
             } ?: emptyList()
-            _devices.value = list.sortedByDescending { it.lastSeenTimestamp }
+            _devices.value = list.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
         }
 
         logsListener = familyDoc.collection("logs")
@@ -800,7 +1045,7 @@ class FamilyRepository(
             markAdminStateChangedAndBroadcast()
             val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
-                withContext(Dispatchers.IO) {
+                bgScope.launch {
                     val res = cloudRestSync.putChild(cloudUrl, code, child)
                     _cloudRestConnected.value = res.ok
                     if (!res.ok && res.error != null) _syncStatusMessage.value = res.error
@@ -855,7 +1100,8 @@ class FamilyRepository(
                     "textMessage" to v.textMessage,
                     "audioPcmGzipBase64" to v.audioPcmGzipBase64,
                     "sampleRate" to v.sampleRate,
-                    "timestamp" to v.timestamp
+                    "timestamp" to v.timestamp,
+                    "targetDeviceId" to v.targetDeviceId
                 )
             },
             "faceEmbeddings" to embeddingsMap,
@@ -989,7 +1235,7 @@ class FamilyRepository(
                 "dailyHistoryMinutes.$today" to newUsedMinutes,
                 "lastUpdatedDate" to today
             )
-            if (foregroundPackage.isNotBlank()) {
+            if (foregroundPackage.isNotBlank() && !SystemAppFilter.isSystemOrNonUserPackage(foregroundPackage)) {
                 // Use FieldPath-safe map merge for package names containing dots
                 val nextTop = (current?.effectiveTopAppsSecondsToday() ?: emptyMap()).toMutableMap()
                 nextTop[foregroundPackage] = (nextTop[foregroundPackage] ?: 0L) + deltaSeconds
@@ -1049,15 +1295,101 @@ class FamilyRepository(
         )
     }
 
+    /** Child -> Admin instant ~10ms UDP ACK right after lock overlay is shown or dismissed! */
+    fun sendInstantLockAck(isLocked: Boolean) {
+        if (isAdminHost) return
+        val code = getSavedFamilyCode()
+        val devId = getOrCreateDeviceId()
+        if (code.isBlank() || devId.isBlank()) return
+        lanSync.sendLockAckToAdmins(code, getSavedAdminHostIp(), devId, isLocked)
+    }
+
+    /** Admin receives instant ~10ms UDP lock/unlock ACK from child device! */
+    private fun applyInstantDeviceLockAckOnAdmin(deviceId: String, isLocked: Boolean) {
+        if (!isAdminHost) return
+        val existing = _devices.value.find { it.deviceId == deviceId } ?: return
+        val updated = existing.copy(
+            isLocked = isLocked,
+            lastSeenTimestamp = System.currentTimeMillis()
+        )
+        _devices.value = (_devices.value.filterNot { it.deviceId == deviceId } + updated)
+            .sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
+        saveLocalDevices()
+    }
+
+    /** Atomic Lock All / Unlock All — updates all children + all devices cleanly in one shot without stale overwrites! */
+    suspend fun setAllDevicesLocked(locked: Boolean) {
+        val code = getSavedFamilyCode()
+        if (code.isBlank()) return
+        val db = firestore
+        if (db == null) {
+            _children.value = _children.value.map { it.copy(forceLocked = locked) }
+                .sortedBy { it.name.lowercase() }
+            _devices.value = _devices.value.map { it.copy(remoteForceLock = locked) }
+                .sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
+            saveLocalChildren()
+            saveLocalDevices()
+            markAdminStateChangedAndBroadcast()
+            // Fire ONE direct UDP broadcast/unicast for ALL devices (~10ms)!
+            lanSync.sendInstantActionToChildren(code, if (locked) "LOCK_DEV" else "UNLOCK_DEV", "ALL")
+            val cloudUrl = activeCloudUrl()
+            if (cloudUrl.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    _children.value.forEach { cloudRestSync.putChild(cloudUrl, code, it) }
+                    _devices.value.forEach { d ->
+                        cloudRestSync.patchDeviceAdminFlags(
+                            baseUrl = cloudUrl,
+                            familyCode = code,
+                            deviceId = d.deviceId,
+                            remoteForceLock = locked,
+                            iconHidden = d.iconHidden,
+                            faceRecognitionRequired = d.faceRecognitionRequired,
+                            assignedChildId = d.assignedChildId,
+                            assignedChildName = d.assignedChildName
+                        )
+                    }
+                }
+            }
+            return
+        }
+        _children.value.forEach { setChildForceLock(it, locked) }
+        _devices.value.forEach { setDeviceRemoteForceLock(it, locked) }
+    }
+
+    /**
+     * Immediately patches local _devices and _children on the child tablet when an instant UDP
+     * LOCK / UNLOCK arrives so devices.collect and children.collect never fight each other with stale state!
+     */
+    fun applyInstantLockStateLocally(deviceId: String, childId: String?, locked: Boolean) {
+        if (isAdminHost) return
+        _devices.value = _devices.value.map { dev ->
+            if (dev.deviceId == deviceId) dev.copy(remoteForceLock = locked) else dev
+        }
+        if (!locked || childId != null) {
+            _children.value = _children.value.map { c ->
+                if (childId == null || c.id == childId) {
+                    if (!locked) c.copy(forceLocked = false)
+                    else c.copy(forceLocked = true)
+                } else c
+            }
+        }
+    }
+
     suspend fun setChildForceLock(child: ChildProfile, locked: Boolean) {
+        // 1. Update Admin state FIRST so any immediate child /sync poll sees the new state!
         saveChild(child.copy(forceLocked = locked))
         if (!locked) {
-            // Also clear remoteForceLock on devices belonging to this child so Unlock works instantly!
+            // Also clear remoteForceLock on devices belonging to this child so Unlock works cleanly!
             _devices.value
                 .filter { it.remoteForceLock && (it.assignedChildId == child.id || it.activeChildId == child.id || _children.value.size == 1) }
                 .forEach { dev ->
                     updateDeviceStatus(dev.copy(remoteForceLock = false))
                 }
+        }
+        // 2. Fire 35-byte direct UDP action for instant (~10ms) Lock/Unlock!
+        val code = getSavedFamilyCode()
+        if (code.isNotBlank()) {
+            lanSync.sendInstantActionToChildren(code, if (locked) "LOCK_CHILD" else "UNLOCK_CHILD", child.id)
         }
         logActivity(
             ActivityLog(
@@ -1088,7 +1420,7 @@ class FamilyRepository(
                 )
             } else device
             val updated = _devices.value.filterNot { it.deviceId == toSave.deviceId } + toSave
-            _devices.value = updated.sortedByDescending { it.lastSeenTimestamp }
+            _devices.value = updated.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
             saveLocalDevices()
             val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
@@ -1148,16 +1480,71 @@ class FamilyRepository(
             .set(data, SetOptions.merge()).await()
     }
 
+    suspend fun sendDeviceCommand(
+        device: ManagedDevice,
+        commandType: DeviceCommandType,
+        message: String = ""
+    ) {
+        val code = getSavedFamilyCode()
+        if (code.isBlank() || device.deviceId.isBlank()) return
+        val cmd = DeviceRemoteCommand(
+            type = commandType,
+            message = message.trim(),
+            timestamp = System.currentTimeMillis()
+        )
+        // Fire direct UDP action FIRST for instant (~10ms) Stop App / Msg / Volume +/- / Mute!
+        if (commandType != DeviceCommandType.NONE) {
+            lanSync.sendInstantActionToChildren(
+                familyCode = code,
+                action = commandType.name,
+                targetId = device.deviceId,
+                commandId = cmd.id,
+                payload = cmd.message
+            )
+        }
+        val updatedDev = device.copy(latestCommand = cmd)
+        val db = firestore
+        if (db == null) {
+            val list = _devices.value.filterNot { it.deviceId == updatedDev.deviceId } + updatedDev
+            _devices.value = list.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
+            saveLocalDevices()
+            markAdminStateChangedAndBroadcast()
+            val cloudUrl = activeCloudUrl()
+            if (cloudUrl.isNotBlank()) {
+                bgScope.launch {
+                    cloudRestSync.patchDeviceCommand(cloudUrl, code, device.deviceId, cmd)
+                }
+            }
+            return
+        }
+        val cmdMap = mapOf(
+            "id" to cmd.id,
+            "type" to cmd.type.name,
+            "message" to cmd.message,
+            "timestamp" to cmd.timestamp
+        )
+        db.collection("families").document(code)
+            .collection("devices").document(device.deviceId)
+            .set(mapOf("latestCommand" to cmdMap), SetOptions.merge()).await()
+    }
+
     suspend fun setDeviceRemoteForceLock(device: ManagedDevice, locked: Boolean) {
-        updateDeviceStatus(device.copy(remoteForceLock = locked))
+        // 1. Always merge against the LATEST device in _devices.value so we never overwrite live isLocked!
+        val latest = _devices.value.find { it.deviceId == device.deviceId } ?: device
+        updateDeviceStatus(latest.copy(remoteForceLock = locked))
         if (!locked) {
-            // Also clear forceLocked on the device's assigned/active child so Unlock works instantly!
+            // Also clear forceLocked on the device's assigned/active child so Unlock works cleanly!
             val linkedChild = _children.value.find {
-                it.id == device.assignedChildId || it.id == device.activeChildId
+                it.id == latest.assignedChildId || it.id == latest.activeChildId
             } ?: _children.value.firstOrNull()
             if (linkedChild != null && linkedChild.forceLocked) {
                 saveChild(linkedChild.copy(forceLocked = false))
             }
+        }
+        // 2. Fire 35-byte direct UDP action for instant (~10ms) Lock/Unlock!
+        val code = getSavedFamilyCode()
+        if (code.isNotBlank()) {
+            lanSync.sendInstantActionToChildren(code, if (locked) "LOCK_DEV" else "UNLOCK_DEV", latest.deviceId)
         }
         logActivity(
             ActivityLog(
@@ -1256,6 +1643,7 @@ class FamilyRepository(
                 faceRecognitionRequired = existing.faceRecognitionRequired,
                 assignedChildId = existing.assignedChildId,
                 assignedChildName = existing.assignedChildName,
+                latestCommand = existing.latestCommand,
                 dailyUsageDate = today,
                 dailyUsedSecondsByChild = mergedDailyMap,
                 dailySlotBitsByChild = mergedSlotMap
@@ -1268,7 +1656,7 @@ class FamilyRepository(
             )
         }
         val updated = _devices.value.filterNot { it.deviceId == merged.deviceId } + merged
-        _devices.value = updated.sortedByDescending { it.lastSeenTimestamp }
+        _devices.value = updated.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
         saveLocalDevices()
 
         // Immediately recalculate every child's Shared Today total from all devices' deduplicated 5-second slots!
@@ -1303,7 +1691,7 @@ class FamilyRepository(
             }
 
             val currentSec = if (child.lastUpdatedDate == today) child.usedSecondsToday else 0L
-            if (authoritativeSec > 0L && authoritativeSec != currentSec) {
+            if (authoritativeSec > currentSec) {
                 changed = true
                 val newMins = (authoritativeSec / 60L).toInt()
                 val history = child.dailyHistoryMinutes.toMutableMap()
@@ -1396,12 +1784,18 @@ class FamilyRepository(
         val today = LocalDate.now().toString()
         val current = _children.value.find { it.id == childId } ?: return
         val baseUsed = if (current.lastUpdatedDate == today) current.usedSecondsToday else 0L
-        val newUsedSeconds = baseUsed + deltaSeconds
+        // On Admin, if child devices are reporting exact 5-second slot bitsets, let
+        // recalculateSharedChildTotalsFromDevices() be the single source of truth for usedSecondsToday
+        // so simultaneous use on 2 tablets is NEVER double-counted by /time deltas!
+        val hasSlotTrackingOnAdmin = isAdminHost && _devices.value.any {
+            it.dailyUsageDate == today && !it.dailySlotBitsByChild[childId].isNullOrBlank()
+        }
+        val newUsedSeconds = if (hasSlotTrackingOnAdmin) baseUsed else baseUsed + deltaSeconds
         val newUsedMinutes = (newUsedSeconds / 60L).toInt()
         val baseBonus = if (current.lastUpdatedDate == today) current.bonusMinutesToday else 0
         val basePerApp = current.effectivePerAppUsedSecondsToday().toMutableMap()
         val baseTopApps = current.effectiveTopAppsSecondsToday().toMutableMap()
-        if (foregroundPackage.isNotBlank()) {
+        if (foregroundPackage.isNotBlank() && !SystemAppFilter.isSystemOrNonUserPackage(foregroundPackage)) {
             baseTopApps[foregroundPackage] = (baseTopApps[foregroundPackage] ?: 0L) + deltaSeconds
             if (current.perAppLimitsMinutes.containsKey(foregroundPackage)) {
                 basePerApp[foregroundPackage] = (basePerApp[foregroundPackage] ?: 0L) + deltaSeconds

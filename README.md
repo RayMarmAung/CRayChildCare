@@ -43,48 +43,55 @@
   - 💛 **Larva Yellow** (chubby yellow larva with silly single antenna & goofy grin)
   - 🐰 **Cheeky Bunny** (bouncing floppy ear, twitching nose & teasing tongue)
   - 🐸 **Silly Frog** (giant popping top eyes & bouncing frog tongue)
-- **Funny Kid-Friendly Cartoon Sound Effects** (synthesized in real time on Media audio stream, zero external MP3s):
-  - Chipmunk/Minion giggles, rubber-chicken squeaky toys, big wet cartoon raspberries, silly duck quacks, bubble pops, classic *"wah-wah-waaah"* sad trombone, springy triple boings, and comical snore-snorts.
+- **17 Funny Kid-Friendly Cartoon Sound Effects** (synthesized in real time on Media audio stream, zero external MP3s, with automatic non-repeating shuffle rotation):
+  - 9 character signature sounds plus **Rubber Chicken Chaos**, **Banana-Peel Slip & BONK!**, **Whoopee Cushion Toot**, **Kazoo Party Fanfare**, **Alien Bloop-Bleep**, **Playful Puppy Yip**, **Pinball Boing & DING!**, and **Giggly Duck Parade** — plus chipmunk/minion giggles, duck quacks, bubble pops, and sad trombone *"wah-wah-waaah!"*.
 - **10 Animated Selectable Lock-Screen Wallpapers**:
   - 🐣 **Pink Chicks** *(Default — pastel pink with hopping baby chicks)*, 🐤 **Como Garden**, 🐛 **Larva Duo**, 🐰 **Bunny Meadow**, 🐸 **Frog Pond**, 🌈 **Rainbow Hearts**, ☁️ **Sky Clouds**, ✨ **Mint Stars**, 🍬 **Candy Sunset**, and 🌙 **Night Galaxy**.
 - **Live Lock-Screen Text from `CRayAdmin`**: Update messages (or quick presets) live on an already-locked screen.
 - **Media Pause & Built-in Touch Keypad**: Automatically pauses YouTube/media playback on lock (`AUDIOFOCUS_GAIN` + Home kick) and uses a built-in touch PIN keypad so Xiaomi/Honor overlays never flicker.
 
-### 3. Healthy Short Breaks & Automatic Bedtime Schedules
+### 3. Dynamic Daily Limits, Allowed Time Windows, Healthy Breaks & Bedtime
+- **Dynamic Per-Day Shared Limits (Mon–Sun)** (`15–360 min` / up to 6 hours):
+  - Set custom screen-time limits per day of the week (e.g., extra time on Saturday & Sunday) and **Allowed Time Windows** (e.g., `7 AM–10 AM`, `12 PM–5 PM`).
 - **Adjustable Short Break Mode** (`CRayAdmin` per child):
   - Automatically triggers a gentle break lock after **15–120 minutes** of continuous use for **5–30 minutes** (e.g., *"Break time! Drink a glass of water & exercise 5 min before continuing!"*).
   - Displays a live break countdown timer and **auto-unlocks** when the break ends.
-- **Automatic Bedtime & Daily Reset**:
-  - Configurable bedtime window (e.g., `21:00 → 07:00`) that locks automatically at bedtime and **automatically unlocks** at wake-up time (`07:00`) or daily reset.
+- **Weekend vs. School-Night Bedtime & Automatic Wake-Up Unlock**:
+  - Configurable school-night and weekend bedtime schedules (e.g., `21:00 → 07:00`) that lock automatically at bedtime and **automatically unlock** at wake-up time (`07:00`) or daily reset.
 - **Gentle Countdown Warnings**: Configurable 15-min, 5-min, and 1-min floating warning banners before lockdown.
 
-### 4. Two-Way Real-Time Voice Call (Walkie-Talkie) & Spoken Announcements
-- **Instant Voice Call to Child's Tablet** (`CRayAdmin` → **Call** button):
-  - Hold to record Mom or Dad's **real voice** (compressed 8 kHz PCM + GZIP) or tap quick presets (*"It's dinner time, come on baby!"*, *"Come to your study room and do your homework!"*).
-  - Plays immediately on the child's tablet over YouTube or games with a cheerful floating banner.
+### 4. Two-Way Real-Time Voice Call (Walkie-Talkie) & Instant Messages
+- **Single-Device & Child-Wide Calls / Messages**:
+  - **Devices tab**: **`🎙️ Call`** and **`💬 Msg`** target **one specific tablet** only.
+  - **Children tab**: **`🎙️ Call All`** and **`💬 Msg All`** reach **all devices** belonging to that child.
+  - Record Mom or Dad's **real voice** (compressed 8 kHz PCM + GZIP) or send instant floating messages (full Unicode & Myanmar text) that appear right over YouTube or games.
 - **Child Talk-Back Reply**:
   - While the call banner is showing, the child can tap **`🎤 Talk Back`** right on the banner to record a voice reply (up to 10s) and send it straight back to **both Mom's and Dad's `CRayAdmin`** phones.
   - Her voice reply **plays automatically** on `CRayAdmin` with **🔊 Replay** and **🎤 Reply** buttons.
 
-### 5. Time's Up Rewards: Math Quiz & PDF Class Review Sheets
-When a child's daily time runs out, they can earn **one bonus extension per day (`5–30 min`)**:
-- **Math Quiz Mode**: Generates kid-friendly arithmetic puzzles (e.g., `11 + 12 = ?`) with a built-in touch keypad.
-- **Class Review Sheet (PDF) Mode**:
-  - Upload your child's school **PDF review sheet** in `CRayAdmin` (rendered to an image) along with the hidden **Answer Key**.
-  - On time-up, the tablet displays the review sheet (without answers) and a built-in touch keyboard (QWERTY / MCQ / numbers).
-  - **Smart Offline Answer Matcher**: Supports exact MCQs, numbers, fill-in-the-blank vocabulary with typo tolerance, built-in synonyms, parent alternatives (`happy / joyful`), short sentences with similar meaning, and **full Unicode / Myanmar text**.
-  - **Learn & Reward**: As long as every question is attempted, if any answers are missed the tablet displays the **correct answers for 8 seconds** so the child learns, then automatically grants the bonus time and unlocks.
+### 5. Star / Chore Rewards & Time's Up Study Rewards
+- **Star / Chore Rewards (`⭐ Stars`)**: Award stars for chores or good behavior and let kids redeem stars for bonus screen time (`5–30 min` per star).
+- **Time's Up Rewards (Math Quiz & PDF Class Review Sheets)**:
+  When a child's daily time runs out, they can earn **one bonus extension per day (`5–30 min`)**:
+  - **Math Quiz Mode**: Generates kid-friendly arithmetic puzzles (e.g., `11 + 12 = ?`) with a built-in touch keypad.
+  - **Class Review Sheet (PDF) Mode**:
+    - Upload your child's school **PDF review sheet** in `CRayAdmin` (rendered to an image) along with the hidden **Answer Key**.
+    - On time-up, the tablet displays the review sheet (without answers) and a built-in touch keyboard (QWERTY / MCQ / numbers).
+    - **Smart Offline Answer Matcher**: Supports exact MCQs, numbers, fill-in-the-blank vocabulary with typo tolerance, built-in synonyms, parent alternatives (`happy / joyful`), short sentences with similar meaning, and **full Unicode / Myanmar text**.
+    - **Learn & Reward**: As long as every question is attempted, if any answers are missed the tablet displays the **correct answers for 8 seconds** so the child learns, then automatically grants the bonus time and unlocks.
 
-### 6. App Rules, Study Exclusions & Multi-App Live Monitoring
+### 6. App Rules, Smart Counting & Instant Remote Device Controls
 - **4-Mode Per-Child App Rules** (synced with real installed apps on each child device):
   - **Block (Prohibited APKs)** — instantly blocks restricted apps.
   - **Per-App Daily Limits** (`15m–60m` per day for apps like YouTube or games).
   - **Free / Study Excluded Apps** — apps like **Microsoft Teams**, **WPS Office**, **Zoom**, or **Google Classroom** pause the screen-time & break counters so homework/online classes never consume play time (unless a game or YouTube is open in split-screen).
   - **Normal** — counts toward the shared daily pool.
-- **Live Running Apps & Real-Time 5-Second Usage Reporting**:
-  - `CRayAdmin → Devices` shows **all currently running apps** on each tablet in real time (e.g., `YouTube + Roblox` in split-screen or Picture-in-Picture).
-  - Usage time counts exact wall-clock seconds, reports every **5 seconds**, displays live seconds (`12m 35s`), and buffers unsent seconds offline if a parent phone sleeps so zero usage time is ever lost.
-- **Immediate Parent Controls**: Top-bar **🔄 Refresh**, **LOCK ALL NOW / UNLOCK ALL**, per-child/per-device Lock/Unlock, **Extend Time (`1–30 min`)**, Remove Device, Weekly 7-Day Charts & Top Apps Today, and Camera-Covered Tamper Alerts.
+- **Smart User-App-Only Counting & Clean Activity Reports**:
+  - Automatically pauses screen-time counting when no user app is open (Home screen / Launcher, Gestures, Keyboards, System UI, Settings, Recents) and filters system packages out of **Activity → Top Apps Today**.
+  - **Simultaneous Multi-Tablet Deduplication + Tablet-to-Tablet Wi-Fi Sync**: Disk-persisted 5-second slot bitsets (`DailyTimeSlots`) sync directly between a child's tablets over Wi-Fi (`UDP 48293`), count simultaneous 2-tablet use as **1x wall-clock time**, and enforce Time's Up even when all Admin phones are locked.
+- **Instant (~25ms) Closed-Loop Remote Controls**:
+  - **Lock / Unlock** & **LOCK ALL NOW / UNLOCK ALL** with direct UDP push (`CRAY_ACT`) + instant UDP confirmation ACK (`CRAY_ACK`) so buttons only flip once the child tablet actually confirms.
+  - **⏹️ Stop Current App** (with confirmation dialog & `Stopping...` ACK), **🔉 Vol- / 🔊 Vol+ / 🔇 Mute** with live media volume %, **🔄 Reset Today (0m)**, **🔋 Low Battery Alert (≤15%)**, **Optional Biometric / Face / PIN / Password App Lock** on `CRayAdmin`, Top-bar **🔄 Refresh**, and Alphabetical Stable Device List.
 
 ### 7. Full Unicode & Myanmar Unicode Support
 - Bundles open-source **Noto Sans Myanmar (Regular & Bold)** across both `CRayAdmin` (Jetpack Compose typography) and `CRayChild` (overlay `TextView`s with generous line spacing) so **Myanmar Unicode** and other scripts render cleanly even on Honor/Xiaomi devices with custom or Zawgyi system themes.

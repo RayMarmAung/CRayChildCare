@@ -7,10 +7,12 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -59,6 +61,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -100,7 +103,9 @@ import com.cray.childcare.shared.data.FamilyRepository
 import com.cray.childcare.shared.face.FaceEnrollmentScreen
 import com.cray.childcare.shared.model.ActivityEventType
 import com.cray.childcare.shared.model.ActivityLog
+import com.cray.childcare.shared.model.AllowedTimeWindow
 import com.cray.childcare.shared.model.ChildProfile
+import com.cray.childcare.shared.model.DeviceCommandType
 import com.cray.childcare.shared.model.FamilySettings
 import com.cray.childcare.shared.model.InstalledAppInfo
 import com.cray.childcare.shared.model.LockWallpaper
@@ -120,7 +125,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -155,13 +160,19 @@ private fun AdminAppRoot() {
 
     var familyCode by remember { mutableStateOf(repository.getSavedFamilyCode()) }
     var wifiOnlyMode by remember { mutableStateOf(repository.isWifiOnlyMode()) }
+    var adminAppLockEnabled by remember { mutableStateOf(repository.isAdminAppLockEnabled()) }
+    var adminUnlocked by remember { mutableStateOf(!repository.isAdminAppLockEnabled()) }
+    var dismissedLowBatteryIds by remember { mutableStateOf(setOf<String>()) }
     var currentTab by remember { mutableStateOf(AdminTab.CHILDREN) }
     var editingChild by remember { mutableStateOf<ChildProfile?>(null) }
     var enrollingChild by remember { mutableStateOf<ChildProfile?>(null) }
     var managingAppsChild by remember { mutableStateOf<ChildProfile?>(null) }
     var messagingChild by remember { mutableStateOf<ChildProfile?>(null) }
     var extendingChild by remember { mutableStateOf<ChildProfile?>(null) }
-    var callingChild by remember { mutableStateOf<ChildProfile?>(null) }
+    var callingTarget by remember { mutableStateOf<Pair<ChildProfile, ManagedDevice?>?>(null) }
+    var broadcastMsgChild by remember { mutableStateOf<ChildProfile?>(null) }
+    var starsChild by remember { mutableStateOf<ChildProfile?>(null) }
+    var resettingChild by remember { mutableStateOf<ChildProfile?>(null) }
     val adminOpenedAtMs = remember { System.currentTimeMillis() }
     var lastPlayedChildReplyId by remember { mutableStateOf("") }
     var incomingChildReply by remember { mutableStateOf<Pair<ChildProfile, VoiceAnnouncement>?>(null) }
@@ -200,6 +211,15 @@ private fun AdminAppRoot() {
         if (familyCode.isNotBlank()) {
             repository.startListening(familyCode)
         }
+    }
+
+    // Optional Parent App Lock (Fingerprint / Face Unlock / Device PIN-Password / Parent PIN)
+    if (adminAppLockEnabled && !adminUnlocked && familyCode.isNotBlank()) {
+        AdminAppLockGate(
+            expectedParentPin = settings.parentPin,
+            onUnlocked = { adminUnlocked = true }
+        )
+        return
     }
 
     // Onboarding screen if no Family Code is set up yet
@@ -335,7 +355,24 @@ private fun AdminAppRoot() {
         ) {
             // Immediate One-Tap Global Lock / Unlock Bar (visible on Children & Devices tabs)
             if (currentTab == AdminTab.CHILDREN || currentTab == AdminTab.DEVICES) {
-                val anyLocked = children.any { it.forceLocked } || devices.any { it.remoteForceLock }
+                var pendingGlobalLock by remember { mutableStateOf<Pair<Boolean, Long>?>(null) }
+                val onlineDevices = devices.filter { it.isOnline() }
+                LaunchedEffect(devices, pendingGlobalLock) {
+                    val p = pendingGlobalLock ?: return@LaunchedEffect
+                    val now = System.currentTimeMillis()
+                    if (now - p.second > 8_000L || onlineDevices.isEmpty()) {
+                        pendingGlobalLock = null
+                        return@LaunchedEffect
+                    }
+                    val confirmed = if (p.first) onlineDevices.all { it.isLocked } else onlineDevices.none { it.isLocked }
+                    if (confirmed) {
+                        pendingGlobalLock = null
+                    } else {
+                        kotlinx.coroutines.delay(1000L)
+                        if (System.currentTimeMillis() - p.second > 8_000L) pendingGlobalLock = null
+                    }
+                }
+                val anyLocked = devices.any { it.isLocked } || children.any { it.forceLocked } || devices.any { it.remoteForceLock }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -344,33 +381,43 @@ private fun AdminAppRoot() {
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val lockingAll = pendingGlobalLock?.first == true
+                    val unlockingAll = pendingGlobalLock?.first == false
                     Button(
                         onClick = {
                             scope.launch {
-                                children.forEach { repository.setChildForceLock(it, true) }
-                                devices.forEach { repository.setDeviceRemoteForceLock(it, true) }
-                                Toast.makeText(context, "Locked all child devices immediately!", Toast.LENGTH_SHORT).show()
+                                if (onlineDevices.isNotEmpty()) {
+                                    pendingGlobalLock = true to System.currentTimeMillis()
+                                }
+                                repository.setAllDevicesLocked(true)
                             }
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F)),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (lockingAll) Color(0xFFF57C00) else Color(0xFFD32F2F)
+                        ),
                         modifier = Modifier
                             .weight(1f)
                             .height(44.dp)
                     ) {
                         Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("LOCK ALL NOW", fontWeight = FontWeight.Bold)
+                        Text(if (lockingAll) "LOCKING ALL..." else "LOCK ALL NOW", fontWeight = FontWeight.Bold)
                     }
                     Button(
                         onClick = {
                             scope.launch {
-                                children.forEach { repository.setChildForceLock(it, false) }
-                                devices.forEach { repository.setDeviceRemoteForceLock(it, false) }
-                                Toast.makeText(context, "Unlocked all child devices!", Toast.LENGTH_SHORT).show()
+                                if (onlineDevices.isNotEmpty()) {
+                                    pendingGlobalLock = false to System.currentTimeMillis()
+                                }
+                                repository.setAllDevicesLocked(false)
                             }
                         },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (anyLocked) Color(0xFF2E7D32) else Color(0xFF546E7A)
+                            containerColor = when {
+                                unlockingAll -> Color(0xFFF57C00)
+                                anyLocked -> Color(0xFF2E7D32)
+                                else -> Color(0xFF546E7A)
+                            }
                         ),
                         modifier = Modifier
                             .weight(1f)
@@ -378,7 +425,7 @@ private fun AdminAppRoot() {
                     ) {
                         Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("UNLOCK ALL", fontWeight = FontWeight.Bold)
+                        Text(if (unlockingAll) "UNLOCKING..." else "UNLOCK ALL", fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -426,7 +473,12 @@ private fun AdminAppRoot() {
                                 Text("🔊 Replay", style = MaterialTheme.typography.labelSmall)
                             }
                             Button(
-                                onClick = { callingChild = replyChild },
+                                onClick = {
+                                    val replyDev = devices.find {
+                                        it.isOnline() && (it.activeChildId == replyChild.id || it.assignedChildId == replyChild.id)
+                                    }
+                                    callingTarget = replyChild to replyDev
+                                },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B)),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                             ) {
@@ -443,21 +495,69 @@ private fun AdminAppRoot() {
                 }
             }
 
+            // Low Battery Alert Banner (< 15%) for any online child device
+            val lowBatteryDevices = devices.filter {
+                it.isOnline() && it.batteryPercent in 1..15 && it.deviceId !in dismissedLowBatteryIds
+            }
+            if (lowBatteryDevices.isNotEmpty()) {
+                val names = lowBatteryDevices.joinToString(", ") { "${it.deviceName} (${it.batteryPercent}%)" }
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFFEBEE)),
+                    elevation = CardDefaults.cardElevation(3.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "🔋 Low Battery Alert!",
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFC62828),
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                "$names — plug in charger soon!",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFB71C1C)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                dismissedLowBatteryIds = dismissedLowBatteryIds + lowBatteryDevices.map { it.deviceId }
+                            },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Text("✕", fontWeight = FontWeight.Bold, color = Color(0xFFC62828))
+                        }
+                    }
+                }
+            }
+
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when (currentTab) {
                 AdminTab.CHILDREN -> ChildrenTab(
                     children = children,
                     devices = devices,
                     onExtendTime = { extendingChild = it },
-                    onToggleLock = { child ->
+                    onToggleLock = { child, targetLocked ->
                         scope.launch {
-                            repository.setChildForceLock(child, !child.forceLocked)
+                            repository.setChildForceLock(child, targetLocked)
                         }
                     },
                     onEdit = { editingChild = it },
                     onManageBlockedApps = { managingAppsChild = it },
                     onSendLockMessage = { messagingChild = it },
-                    onVoiceCall = { callingChild = it },
+                    onCallAllChildDevices = { callingTarget = it to null },
+                    onMsgAllChildDevices = { broadcastMsgChild = it },
+                    onOpenStars = { starsChild = it },
+                    onResetToday = { resettingChild = it },
                     onEnrollFace = { child ->
                         val granted = ContextCompat.checkSelfPermission(
                             context,
@@ -476,9 +576,9 @@ private fun AdminAppRoot() {
                     children = children,
                     familyCode = familyCode,
                     syncStatus = syncStatusMessage,
-                    onToggleRemoteLock = { device ->
+                    onToggleRemoteLock = { device, targetLocked ->
                         scope.launch {
-                            repository.setDeviceRemoteForceLock(device, !device.remoteForceLock)
+                            repository.setDeviceRemoteForceLock(device, targetLocked)
                         }
                     },
                     onToggleIconHidden = { device ->
@@ -515,6 +615,23 @@ private fun AdminAppRoot() {
                             repository.deleteDevice(device.deviceId)
                             Toast.makeText(context, "Removed ${device.deviceName}", Toast.LENGTH_SHORT).show()
                         }
+                    },
+                    onVoiceCall = { child, device -> callingTarget = child to device },
+                    onSendCommand = { device, cmdType, msg ->
+                        scope.launch {
+                            repository.sendDeviceCommand(device, cmdType, msg)
+                            val label = when (cmdType) {
+                                DeviceCommandType.STOP_CURRENT_APP -> "Stopping current app on ${device.deviceName}..."
+                                DeviceCommandType.VOLUME_UP -> "Volume + sent to ${device.deviceName}"
+                                DeviceCommandType.VOLUME_DOWN -> "Volume - sent to ${device.deviceName}"
+                                DeviceCommandType.VOLUME_MUTE -> "Muted ${device.deviceName}"
+                                DeviceCommandType.SHOW_MESSAGE -> "Message sent to ${device.deviceName}!"
+                                DeviceCommandType.NONE -> ""
+                            }
+                            if (label.isNotBlank()) {
+                                Toast.makeText(context, label, Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     }
                 )
 
@@ -530,6 +647,17 @@ private fun AdminAppRoot() {
                     wifiOnlyMode = wifiOnlyMode,
                     wifiIp = wifiIp,
                     savedCloudUrl = repository.getSavedCloudSyncUrl(),
+                    adminAppLockEnabled = adminAppLockEnabled,
+                    onToggleAdminAppLock = { enabled ->
+                        adminAppLockEnabled = enabled
+                        repository.setAdminAppLockEnabled(enabled)
+                        Toast.makeText(
+                            context,
+                            if (enabled) "CRayAdmin App Lock ON (Biometric / PIN / Password)"
+                            else "CRayAdmin App Lock OFF",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
                     onToggleWifiOnlyMode = { enabled ->
                         wifiOnlyMode = enabled
                         repository.setWifiOnlyMode(enabled)
@@ -669,33 +797,114 @@ private fun AdminAppRoot() {
         )
     }
 
-    callingChild?.let { child ->
+    starsChild?.let { child ->
+        val freshChild = children.find { it.id == child.id } ?: child
+        StarRewardsDialog(
+            child = freshChild,
+            onDismiss = { starsChild = null },
+            onAwardStar = { reason ->
+                scope.launch {
+                    repository.awardStar(freshChild, reason)
+                    Toast.makeText(context, "⭐ +1 star given to ${freshChild.name}!", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onRedeemStar = {
+                scope.launch {
+                    val ok = repository.redeemStarForBonusTime(freshChild)
+                    if (ok) {
+                        Toast.makeText(
+                            context,
+                            "⭐ Redeemed 1 star for +${freshChild.minutesPerStar}m bonus time!",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        )
+    }
+
+    resettingChild?.let { child ->
+        AlertDialog(
+            onDismissRequest = { resettingChild = null },
+            title = { Text("🔄 Reset Today's Usage?") },
+            text = {
+                Text("Reset ${child.name}'s Shared Today usage (${child.formattedUsedTime()}) back to 0m across all tablets?")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            repository.resetChildUsageToday(child)
+                            Toast.makeText(context, "Reset ${child.name}'s usage to 0m!", Toast.LENGTH_SHORT).show()
+                            resettingChild = null
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B))
+                ) { Text("Reset to 0m") }
+            },
+            dismissButton = {
+                TextButton(onClick = { resettingChild = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    broadcastMsgChild?.let { child ->
+        SendDeviceMessageDialog(
+            targetLabel = "${child.name}'s devices",
+            onDismiss = { broadcastMsgChild = null },
+            onSend = { msg ->
+                scope.launch {
+                    val targetDevices = devices.filter {
+                        it.assignedChildId == child.id || it.activeChildId == child.id || children.size == 1
+                    }
+                    if (targetDevices.isEmpty()) {
+                        Toast.makeText(context, "No linked devices for ${child.name}", Toast.LENGTH_SHORT).show()
+                    } else {
+                        targetDevices.forEach { dev ->
+                            repository.sendDeviceCommand(dev, DeviceCommandType.SHOW_MESSAGE, msg)
+                        }
+                        Toast.makeText(
+                            context,
+                            "Message sent to ${targetDevices.size} device(s) for ${child.name}!",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    broadcastMsgChild = null
+                }
+            }
+        )
+    }
+
+    callingTarget?.let { (child, targetDevice) ->
         VoiceCallDialog(
             child = child,
-            onDismiss = { callingChild = null },
+            targetDeviceName = targetDevice?.deviceName,
+            onDismiss = { callingTarget = null },
             onSendVoice = { announcement ->
                 scope.launch {
-                    repository.saveChild(child.copy(latestVoiceAnnouncement = announcement))
+                    val targeted = announcement.copy(targetDeviceId = targetDevice?.deviceId.orEmpty())
+                    repository.saveChild(child.copy(latestVoiceAnnouncement = targeted))
+                    val destLabel = targetDevice?.deviceName ?: child.name
                     repository.logActivity(
                         ActivityLog(
                             childId = child.id,
                             childName = child.name,
-                            deviceId = repository.getOrCreateDeviceId(),
-                            deviceName = "Parent Admin",
+                            deviceId = targetDevice?.deviceId ?: repository.getOrCreateDeviceId(),
+                            deviceName = targetDevice?.deviceName ?: "Parent Admin",
                             eventType = ActivityEventType.VOICE_CALL_SENT,
-                            message = if (announcement.audioPcmGzipBase64.isNotBlank()) {
-                                "Sent real voice call to ${child.name}"
+                            message = if (targeted.audioPcmGzipBase64.isNotBlank()) {
+                                "Sent real voice call to $destLabel"
                             } else {
-                                "Spoke to ${child.name}: \"${announcement.textMessage}\""
+                                "Spoke to $destLabel: \"${targeted.textMessage}\""
                             }
                         )
                     )
                     Toast.makeText(
                         context,
-                        "Voice sent to ${child.name}'s tablet!",
+                        "Voice sent to $destLabel!",
                         Toast.LENGTH_SHORT
                     ).show()
-                    callingChild = null
+                    callingTarget = null
                 }
             }
         )
@@ -790,13 +999,41 @@ private fun ChildrenTab(
     children: List<ChildProfile>,
     devices: List<ManagedDevice>,
     onExtendTime: (ChildProfile) -> Unit,
-    onToggleLock: (ChildProfile) -> Unit,
+    onToggleLock: (ChildProfile, Boolean) -> Unit,
     onEdit: (ChildProfile) -> Unit,
     onManageBlockedApps: (ChildProfile) -> Unit,
     onSendLockMessage: (ChildProfile) -> Unit,
-    onVoiceCall: (ChildProfile) -> Unit,
+    onCallAllChildDevices: (ChildProfile) -> Unit,
+    onMsgAllChildDevices: (ChildProfile) -> Unit,
+    onOpenStars: (ChildProfile) -> Unit,
+    onResetToday: (ChildProfile) -> Unit,
     onEnrollFace: (ChildProfile) -> Unit
 ) {
+    var pendingChildLock by remember { mutableStateOf<Map<String, Pair<Boolean, Long>>>(emptyMap()) }
+
+    // Clear pending spinner the instant child device confirms the new lock state (or after 10s timeout)
+    LaunchedEffect(devices, children, pendingChildLock) {
+        if (pendingChildLock.isEmpty()) return@LaunchedEffect
+        val now = System.currentTimeMillis()
+        val remaining = pendingChildLock.filter { (childId, pair) ->
+            val (wantLocked, sentAt) = pair
+            if (now - sentAt > 10_000L) return@filter false
+            val linkedOnline = devices.filter {
+                it.isOnline() && (it.assignedChildId == childId || it.activeChildId == childId || children.size == 1)
+            }
+            if (linkedOnline.isEmpty()) return@filter false
+            val confirmed = if (wantLocked) linkedOnline.any { it.isLocked } else linkedOnline.none { it.isLocked }
+            !confirmed
+        }
+        if (remaining.size != pendingChildLock.size) {
+            pendingChildLock = remaining
+        } else {
+            kotlinx.coroutines.delay(1000L)
+            val now2 = System.currentTimeMillis()
+            val afterTimeout = pendingChildLock.filter { now2 - it.value.second <= 10_000L }
+            if (afterTimeout.size != pendingChildLock.size) pendingChildLock = afterTimeout
+        }
+    }
     if (children.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -948,20 +1185,46 @@ private fun ChildrenTab(
                             Spacer(Modifier.width(4.dp))
                             Text("Face")
                         }
+                        val linkedOnline = devices.filter {
+                            it.isOnline() && (it.assignedChildId == child.id || it.activeChildId == child.id || children.size == 1)
+                        }
+                        val confirmedLocked = if (linkedOnline.isNotEmpty()) {
+                            linkedOnline.any { it.isLocked }
+                        } else {
+                            child.forceLocked
+                        }
+                        val pendingPair = pendingChildLock[child.id]
                         Button(
-                            onClick = { onToggleLock(child) },
+                            onClick = {
+                                val nextLocked = !confirmedLocked
+                                if (linkedOnline.isNotEmpty()) {
+                                    pendingChildLock = pendingChildLock + (child.id to (nextLocked to System.currentTimeMillis()))
+                                }
+                                onToggleLock(child, nextLocked)
+                            },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (child.forceLocked) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error
+                                containerColor = when {
+                                    pendingPair != null -> Color(0xFFF57C00)
+                                    confirmedLocked -> Color(0xFF2E7D32)
+                                    else -> MaterialTheme.colorScheme.error
+                                }
                             ),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
-                                if (child.forceLocked) Icons.Default.LockOpen else Icons.Default.Lock,
+                                if (confirmedLocked) Icons.Default.LockOpen else Icons.Default.Lock,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text(if (child.forceLocked) "Unlock" else "Lock")
+                            Text(
+                                when {
+                                    pendingPair != null -> if (pendingPair.first) "Locking..." else "Unlocking..."
+                                    confirmedLocked -> "Unlock"
+                                    else -> "Lock"
+                                },
+                                maxLines = 1
+                            )
                         }
                     }
 
@@ -983,16 +1246,48 @@ private fun ChildrenTab(
                         ) {
                             Icon(Icons.Default.Message, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(3.dp))
-                            Text("Text", style = MaterialTheme.typography.labelMedium)
+                            Text("Lock Text", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Button(
+                            onClick = { onMsgAllChildDevices(child) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("💬 Msg All", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                         }
                         Button(
-                            onClick = { onVoiceCall(child) },
+                            onClick = { onCallAllChildDevices(child) },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE91E63)),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("Call", style = MaterialTheme.typography.labelMedium)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Call All", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Button(
+                            onClick = { onOpenStars(child) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF8F00)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("⭐ Stars (${child.starsBalance})", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { onResetToday(child) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("🔄 Reset Today", style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
@@ -1007,12 +1302,58 @@ private fun DevicesTab(
     children: List<ChildProfile>,
     familyCode: String,
     syncStatus: String,
-    onToggleRemoteLock: (ManagedDevice) -> Unit,
+    onToggleRemoteLock: (ManagedDevice, Boolean) -> Unit,
     onToggleIconHidden: (ManagedDevice) -> Unit,
     onUpdateDeviceMode: (ManagedDevice, Boolean, ChildProfile?) -> Unit,
-    onDeleteDevice: (ManagedDevice) -> Unit
+    onDeleteDevice: (ManagedDevice) -> Unit,
+    onVoiceCall: (ChildProfile, ManagedDevice) -> Unit,
+    onSendCommand: (ManagedDevice, DeviceCommandType, String) -> Unit
 ) {
+    val context = LocalContext.current
     var deviceToDelete by remember { mutableStateOf<ManagedDevice?>(null) }
+    var deviceToMessage by remember { mutableStateOf<ManagedDevice?>(null) }
+    var deviceToStop by remember { mutableStateOf<ManagedDevice?>(null) }
+    var pendingDeviceLock by remember { mutableStateOf<Map<String, Pair<Boolean, Long>>>(emptyMap()) }
+    var pendingDeviceStop by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+
+    // Clear "Stopping..." once child device confirms no user app is running (or after 8s)
+    LaunchedEffect(devices, pendingDeviceStop) {
+        if (pendingDeviceStop.isEmpty()) return@LaunchedEffect
+        val now = System.currentTimeMillis()
+        val remaining = pendingDeviceStop.filter { (devId, sentAt) ->
+            if (now - sentAt > 8_000L) return@filter false
+            val dev = devices.find { it.deviceId == devId } ?: return@filter false
+            dev.activeRunningApps.isNotEmpty()
+        }
+        if (remaining.size != pendingDeviceStop.size) {
+            pendingDeviceStop = remaining
+        } else {
+            kotlinx.coroutines.delay(1000L)
+            val now2 = System.currentTimeMillis()
+            val afterTimeout = pendingDeviceStop.filter { now2 - it.value <= 8_000L }
+            if (afterTimeout.size != pendingDeviceStop.size) pendingDeviceStop = afterTimeout
+        }
+    }
+
+    // Only flip Lock <-> Unlock once the child device actually confirms device.isLocked == target!
+    LaunchedEffect(devices, pendingDeviceLock) {
+        if (pendingDeviceLock.isEmpty()) return@LaunchedEffect
+        val now = System.currentTimeMillis()
+        val remaining = pendingDeviceLock.filter { (devId, pair) ->
+            val (wantLocked, sentAt) = pair
+            if (now - sentAt > 10_000L) return@filter false
+            val dev = devices.find { it.deviceId == devId } ?: return@filter false
+            dev.isLocked != wantLocked
+        }
+        if (remaining.size != pendingDeviceLock.size) {
+            pendingDeviceLock = remaining
+        } else {
+            kotlinx.coroutines.delay(1000L)
+            val now2 = System.currentTimeMillis()
+            val afterTimeout = pendingDeviceLock.filter { now2 - it.value.second <= 10_000L }
+            if (afterTimeout.size != pendingDeviceLock.size) pendingDeviceLock = afterTimeout
+        }
+    }
     if (devices.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1037,11 +1378,15 @@ private fun DevicesTab(
         return
     }
 
+    val sortedDevices = remember(devices) {
+        devices.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        items(devices, key = { it.deviceId }) { device ->
+        items(sortedDevices, key = { it.deviceId }) { device ->
             val online = device.isOnline()
             Card(elevation = CardDefaults.cardElevation(2.dp)) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1116,6 +1461,97 @@ private fun DevicesTab(
                         style = MaterialTheme.typography.bodySmall
                     )
 
+                    // Quick Remote Controls Row 1: Stop Current App (with confirmation) + Msg + Call
+                    val isStopping = pendingDeviceStop.containsKey(device.deviceId)
+                    val linkedChildForCall = children.find {
+                        it.id == device.activeChildId || it.id == device.assignedChildId
+                    } ?: children.firstOrNull()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = { if (!isStopping) deviceToStop = device },
+                            enabled = !isStopping,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE65100)),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.weight(1f).height(36.dp)
+                        ) {
+                            if (isStopping) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(13.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Stopping...", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            } else {
+                                Text("⏹️ Stop", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        Button(
+                            onClick = { deviceToMessage = device },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2)),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.weight(1f).height(36.dp)
+                        ) {
+                            Text("💬 Msg", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        }
+                        Button(
+                            onClick = {
+                                if (linkedChildForCall != null) {
+                                    onVoiceCall(linkedChildForCall, device)
+                                } else {
+                                    Toast.makeText(context, "Add a child profile first", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE91E63)),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.weight(1f).height(36.dp)
+                        ) {
+                            Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("Call", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    // Quick Remote Controls Row 2: Volume Down / Level / Up / Mute
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = { onSendCommand(device, DeviceCommandType.VOLUME_DOWN, "") },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.weight(1f).height(34.dp)
+                        ) {
+                            Text("🔉 Vol-", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        }
+                        Text(
+                            text = if (device.mediaVolumePercent >= 0) "${device.mediaVolumePercent}%" else "Vol",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+                        OutlinedButton(
+                            onClick = { onSendCommand(device, DeviceCommandType.VOLUME_UP, "") },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.weight(1f).height(34.dp)
+                        ) {
+                            Text("🔊 Vol+", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { onSendCommand(device, DeviceCommandType.VOLUME_MUTE, "") },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.weight(1f).height(34.dp)
+                        ) {
+                            Text("🔇 Mute", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
                     // Face Recognition ON/OFF (Shared Phone vs Dedicated Child Tablet)
                     Row(
                         modifier = Modifier
@@ -1189,25 +1625,80 @@ private fun DevicesTab(
                             Spacer(Modifier.width(6.dp))
                             Text(if (device.iconHidden) "Show Icon" else "Hide Icon")
                         }
+                        val devPending = pendingDeviceLock[device.deviceId]
                         Button(
-                            onClick = { onToggleRemoteLock(device) },
+                            onClick = {
+                                val nextLocked = !device.isLocked
+                                pendingDeviceLock = pendingDeviceLock + (device.deviceId to (nextLocked to System.currentTimeMillis()))
+                                onToggleRemoteLock(device, nextLocked)
+                            },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (device.remoteForceLock) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error
+                                containerColor = when {
+                                    devPending != null -> Color(0xFFF57C00)
+                                    device.isLocked -> Color(0xFF2E7D32)
+                                    else -> MaterialTheme.colorScheme.error
+                                }
                             ),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
-                                if (device.remoteForceLock) Icons.Default.LockOpen else Icons.Default.Lock,
+                                if (device.isLocked) Icons.Default.LockOpen else Icons.Default.Lock,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text(if (device.remoteForceLock) "Unlock" else "Lock Now")
+                            Text(
+                                when {
+                                    devPending != null -> if (devPending.first) "Locking..." else "Unlocking..."
+                                    device.isLocked -> "Unlock"
+                                    else -> "Lock Now"
+                                }
+                            )
                         }
                     }
                 }
             }
         }
+    }
+
+    deviceToStop?.let { target ->
+        val runningLabel = target.activeRunningApps
+            .ifEmpty { listOfNotNull(target.currentForegroundApp.ifBlank { null }) }
+            .joinToString(", ")
+            .ifBlank { "current foreground app" }
+        AlertDialog(
+            onDismissRequest = { deviceToStop = null },
+            title = { Text("⏹️ Stop Current App?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Stop $runningLabel and return '${target.deviceName}' to the Home screen?")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDeviceStop = pendingDeviceStop + (target.deviceId to System.currentTimeMillis())
+                        onSendCommand(target, DeviceCommandType.STOP_CURRENT_APP, "")
+                        deviceToStop = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE65100))
+                ) {
+                    Text("⏹️ Stop App")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deviceToStop = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    deviceToMessage?.let { target ->
+        SendDeviceMessageDialog(
+            targetLabel = target.deviceName,
+            onDismiss = { deviceToMessage = null },
+            onSend = { msg ->
+                onSendCommand(target, DeviceCommandType.SHOW_MESSAGE, msg)
+                deviceToMessage = null
+            }
+        )
     }
 
     deviceToDelete?.let { dev ->
@@ -1358,9 +1849,12 @@ private fun ActivityAndReportsTab(
                                     }
                                 }
 
-                                // Top Apps Today
+                                // Top Apps Today (exclude system/gesture/keyboard/launcher packages)
                                 val topApps = child.effectiveTopAppsSecondsToday()
                                     .entries
+                                    .filterNot { (pkg, _) ->
+                                        com.cray.childcare.shared.model.SystemAppFilter.isSystemOrNonUserPackage(pkg)
+                                    }
                                     .sortedByDescending { it.value }
                                     .take(5)
                                 if (topApps.isNotEmpty()) {
@@ -1452,6 +1946,8 @@ private fun SettingsTab(
     wifiOnlyMode: Boolean,
     wifiIp: String,
     savedCloudUrl: String,
+    adminAppLockEnabled: Boolean,
+    onToggleAdminAppLock: (Boolean) -> Unit,
     onToggleWifiOnlyMode: (Boolean) -> Unit,
     onSaveCloudUrl: (String) -> Unit,
     onSaveSettings: (FamilySettings) -> Unit,
@@ -1469,6 +1965,31 @@ private fun SettingsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        // Optional Parent App Lock (Fingerprint / Face Unlock / Device PIN-Password / Parent PIN)
+        Card(elevation = CardDefaults.cardElevation(2.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "🔒 Protect CRayAdmin App",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        "Require Fingerprint, Face Unlock, Device PIN/Password, or Parent PIN to open CRayAdmin on this phone.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = adminAppLockEnabled, onCheckedChange = onToggleAdminAppLock)
+            }
+        }
+
         Card(elevation = CardDefaults.cardElevation(2.dp)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Family Pairing Code", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
@@ -1606,9 +2127,20 @@ private fun EditChildDialog(
     val context = LocalContext.current
     var name by remember { mutableStateOf(initial.name) }
     var dailyLimit by remember { mutableIntStateOf(initial.dailyLimitMinutes) }
+    var customScheduleEnabled by remember { mutableStateOf(initial.perDayLimitMinutes.isNotEmpty()) }
+    var perDayLimits by remember { mutableStateOf(initial.perDayLimitMinutes) }
+    var selectedDayKey by remember { mutableStateOf("SAT") }
     var bedtimeEnabled by remember { mutableStateOf(initial.bedtimeEnabled) }
     var bedtimeStart by remember { mutableIntStateOf(initial.bedtimeStartHour) }
     var bedtimeEnd by remember { mutableIntStateOf(initial.bedtimeEndHour) }
+    var weekendBedtimeEnabled by remember { mutableStateOf(initial.weekendBedtimeEnabled) }
+    var weekendBedtimeStart by remember { mutableIntStateOf(initial.weekendBedtimeStartHour) }
+    var weekendBedtimeEnd by remember { mutableIntStateOf(initial.weekendBedtimeEndHour) }
+    var minutesPerStar by remember { mutableIntStateOf(initial.minutesPerStar) }
+    var allowedWindowsEnabled by remember { mutableStateOf(initial.allowedTimeWindowsEnabled) }
+    var allowedWindows by remember { mutableStateOf(initial.allowedTimeWindows) }
+    var newWinStartHour by remember { mutableIntStateOf(7) }
+    var newWinEndHour by remember { mutableIntStateOf(10) }
     var mockingStyle by remember { mutableStateOf(initial.mockingStyle) }
     var lockWallpaper by remember { mutableStateOf(initial.lockWallpaper) }
     var mockingMessage by remember { mutableStateOf(initial.mockingMessage) }
@@ -1661,12 +2193,137 @@ private fun EditChildDialog(
                     val m = dailyLimit % 60
                     if (m > 0) "$dailyLimit min (${h}h ${m}m)" else "$dailyLimit min (${h}h)"
                 } else "$dailyLimit min"
-                Text("Daily Shared Limit: $limitLabel", fontWeight = FontWeight.SemiBold)
+                Text("Default Daily Shared Limit: $limitLabel", fontWeight = FontWeight.SemiBold)
                 Slider(
                     value = dailyLimit.toFloat().coerceIn(15f, 360f),
                     onValueChange = { dailyLimit = ((it.toInt() / 5) * 5).coerceIn(15, 360) },
                     valueRange = 15f..360f
                 )
+
+                // Dynamic Per-Day Limits (Mon–Sun / Weekend Boost!)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Dynamic Mon–Sun Limits", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Set different limits for weekdays & weekends",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = customScheduleEnabled,
+                        onCheckedChange = { enabled ->
+                            customScheduleEnabled = enabled
+                            if (enabled && perDayLimits.isEmpty()) {
+                                val wknd = (dailyLimit + 60).coerceAtMost(360)
+                                perDayLimits = mapOf(
+                                    "MON" to dailyLimit, "TUE" to dailyLimit, "WED" to dailyLimit,
+                                    "THU" to dailyLimit, "FRI" to dailyLimit,
+                                    "SAT" to wknd, "SUN" to wknd
+                                )
+                            }
+                        }
+                    )
+                }
+
+                if (customScheduleEnabled) {
+                    val dayEntries = remember {
+                        listOf(
+                            "MON" to "Mon", "TUE" to "Tue", "WED" to "Wed",
+                            "THU" to "Thu", "FRI" to "Fri", "SAT" to "Sat", "SUN" to "Sun"
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                perDayLimits = mapOf(
+                                    "MON" to 60, "TUE" to 60, "WED" to 60, "THU" to 60, "FRI" to 60,
+                                    "SAT" to 120, "SUN" to 120
+                                )
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Wkdy 1h / Wknd 2h", style = MaterialTheme.typography.labelSmall) }
+                        OutlinedButton(
+                            onClick = {
+                                perDayLimits = mapOf(
+                                    "MON" to 60, "TUE" to 60, "WED" to 60, "THU" to 60, "FRI" to 60,
+                                    "SAT" to 180, "SUN" to 180
+                                )
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Wkdy 1h / Wknd 3h", style = MaterialTheme.typography.labelSmall) }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        dayEntries.forEach { (key, label) ->
+                            val mins = perDayLimits[key] ?: dailyLimit
+                            val isSelected = selectedDayKey == key
+                            val isWeekend = key == "SAT" || key == "SUN"
+                            Column(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        when {
+                                            isSelected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                            isWeekend -> Color(0xFFFFF3E0)
+                                            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                        }
+                                    )
+                                    .border(
+                                        width = if (isSelected) 2.dp else 1.dp,
+                                        color = if (isSelected) MaterialTheme.colorScheme.primary else Color.LightGray,
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable { selectedDayKey = key }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isWeekend) Color(0xFFE65100) else MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    if (mins >= 60 && mins % 60 == 0) "${mins / 60}h" else "${mins}m",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+
+                    val selMins = (perDayLimits[selectedDayKey] ?: dailyLimit).coerceIn(15, 360)
+                    val selDayName = dayEntries.firstOrNull { it.first == selectedDayKey }?.second ?: selectedDayKey
+                    val selLabel = if (selMins >= 60) {
+                        val h = selMins / 60
+                        val m = selMins % 60
+                        if (m > 0) "$selMins min (${h}h ${m}m)" else "$selMins min (${h}h)"
+                    } else "$selMins min"
+                    Text("$selDayName Limit: $selLabel", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                    Slider(
+                        value = selMins.toFloat(),
+                        onValueChange = {
+                            val snapped = ((it.toInt() / 5) * 5).coerceIn(15, 360)
+                            perDayLimits = perDayLimits + (selectedDayKey to snapped)
+                        },
+                        valueRange = 15f..360f
+                    )
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1690,6 +2347,148 @@ private fun EditChildDialog(
                         onValueChange = { bedtimeEnd = it.toInt() },
                         valueRange = 5f..10f
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("🌙 Weekend Bedtime (Fri/Sat Night)", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Later bedtime on Fri/Sat nights (${weekendBedtimeStart}:00 – ${weekendBedtimeEnd}:00)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(checked = weekendBedtimeEnabled, onCheckedChange = { weekendBedtimeEnabled = it })
+                    }
+                    if (weekendBedtimeEnabled) {
+                        Text("Fri/Sat bedtime starts at ${weekendBedtimeStart}:00", style = MaterialTheme.typography.bodySmall)
+                        Slider(
+                            value = weekendBedtimeStart.toFloat(),
+                            onValueChange = { weekendBedtimeStart = it.toInt().coerceIn(19, 23) },
+                            valueRange = 19f..23f
+                        )
+                        Text("Sat/Sun wake-up unlocks at ${weekendBedtimeEnd}:00", style = MaterialTheme.typography.bodySmall)
+                        Slider(
+                            value = weekendBedtimeEnd.toFloat(),
+                            onValueChange = { weekendBedtimeEnd = it.toInt().coerceIn(5, 11) },
+                            valueRange = 5f..11f
+                        )
+                    }
+                }
+
+                // Star / Chore Reward value
+                Text("⭐ Star Reward Value: +$minutesPerStar min per star", fontWeight = FontWeight.SemiBold)
+                Slider(
+                    value = minutesPerStar.toFloat().coerceIn(5f, 30f),
+                    onValueChange = { minutesPerStar = ((it.toInt() / 5) * 5).coerceIn(5, 30) },
+                    valueRange = 5f..30f
+                )
+
+                // Allowed Time Windows (e.g. 7 AM – 10 AM, 12 PM – 5 PM)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Allowed Time Windows", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Only allow tablet use during specific hours (auto-unlocks when window opens)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = allowedWindowsEnabled,
+                        onCheckedChange = { enabled ->
+                            allowedWindowsEnabled = enabled
+                            if (enabled && allowedWindows.isEmpty()) {
+                                allowedWindows = listOf(
+                                    AllowedTimeWindow(7, 0, 10, 0),
+                                    AllowedTimeWindow(12, 0, 17, 0)
+                                )
+                            }
+                        }
+                    )
+                }
+
+                if (allowedWindowsEnabled) {
+                    allowedWindows.forEachIndexed { idx, win ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFFE3F2FD))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "🕒 ${win.formatted()}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF0D47A1)
+                            )
+                            TextButton(
+                                onClick = {
+                                    allowedWindows = allowedWindows.filterIndexed { i, _ -> i != idx }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text("✕", color = Color(0xFFD32F2F), fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    Text(
+                        "Add Window: ${AllowedTimeWindow.format12h(newWinStartHour)} – ${AllowedTimeWindow.format12h(newWinEndHour)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("From", style = MaterialTheme.typography.labelSmall)
+                            Slider(
+                                value = newWinStartHour.toFloat(),
+                                onValueChange = {
+                                    newWinStartHour = it.toInt().coerceIn(5, 22)
+                                    if (newWinEndHour <= newWinStartHour) {
+                                        newWinEndHour = (newWinStartHour + 1).coerceAtMost(23)
+                                    }
+                                },
+                                valueRange = 5f..22f
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("To", style = MaterialTheme.typography.labelSmall)
+                            Slider(
+                                value = newWinEndHour.toFloat(),
+                                onValueChange = {
+                                    newWinEndHour = it.toInt().coerceIn(6, 23)
+                                    if (newWinStartHour >= newWinEndHour) {
+                                        newWinStartHour = (newWinEndHour - 1).coerceAtLeast(5)
+                                    }
+                                },
+                                valueRange = 6f..23f
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val candidate = AllowedTimeWindow(newWinStartHour, 0, newWinEndHour, 0)
+                            if (allowedWindows.none { it == candidate }) {
+                                allowedWindows = (allowedWindows + candidate).sortedBy { it.startHour * 60 + it.startMinute }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("+ Add ${AllowedTimeWindow.format12h(newWinStartHour)} – ${AllowedTimeWindow.format12h(newWinEndHour)}")
+                    }
                 }
 
                 Text("Mocking Face Style: ${mockingStyle.displayName}", fontWeight = FontWeight.SemiBold)
@@ -1936,9 +2735,16 @@ private fun EditChildDialog(
                             initial.copy(
                                 name = name.trim(),
                                 dailyLimitMinutes = dailyLimit.coerceIn(15, 360),
+                                perDayLimitMinutes = if (customScheduleEnabled) perDayLimits else emptyMap(),
                                 bedtimeEnabled = bedtimeEnabled,
                                 bedtimeStartHour = bedtimeStart,
                                 bedtimeEndHour = bedtimeEnd,
+                                weekendBedtimeEnabled = weekendBedtimeEnabled,
+                                weekendBedtimeStartHour = weekendBedtimeStart,
+                                weekendBedtimeEndHour = weekendBedtimeEnd,
+                                minutesPerStar = minutesPerStar.coerceIn(5, 30),
+                                allowedTimeWindowsEnabled = allowedWindowsEnabled,
+                                allowedTimeWindows = if (allowedWindowsEnabled) allowedWindows else emptyList(),
                                 mockingStyle = mockingStyle,
                                 lockWallpaper = lockWallpaper,
                                 mockingMessage = mockingMessage.ifBlank { "Haha! Time's up! Go play outside!" },
@@ -2372,8 +3178,72 @@ private fun ExtendTimeDialog(
 }
 
 @Composable
+private fun SendDeviceMessageDialog(
+    targetLabel: String,
+    onDismiss: () -> Unit,
+    onSend: (String) -> Unit
+) {
+    var message by remember { mutableStateOf("") }
+    val presets = remember {
+        listOf(
+            "It's dinner time, come on baby! 🍽️",
+            "Come to your study room and do your homework! 📚",
+            "Drink a glass of water & rest your eyes! 💧",
+            "Time to wash up and brush your teeth! 🪥"
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("💬 Send Message to $targetLabel", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "Shows a floating message banner right on her screen (supports Unicode & Myanmar text!).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = message,
+                    onValueChange = { message = it },
+                    label = { Text("Message") },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("Quick Messages:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                presets.forEach { preset ->
+                    OutlinedButton(
+                        onClick = { message = preset },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(preset, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (message.isNotBlank()) onSend(message.trim())
+                },
+                enabled = message.isNotBlank()
+            ) {
+                Text("📨 Send Message")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
 private fun VoiceCallDialog(
     child: ChildProfile,
+    targetDeviceName: String? = null,
     onDismiss: () -> Unit,
     onSendVoice: (VoiceAnnouncement) -> Unit
 ) {
@@ -2381,7 +3251,6 @@ private fun VoiceCallDialog(
     val recorder = remember { VoiceRecorderHelper() }
     var isRecording by remember { mutableStateOf(false) }
     var recordSeconds by remember { mutableIntStateOf(0) }
-    var textMessage by remember { mutableStateOf("It's dinner time, come on baby!") }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -2403,14 +3272,13 @@ private fun VoiceCallDialog(
                 recordSeconds++
             }
             if (isRecording) {
-                // Auto-send at 15s max
                 isRecording = false
                 val encoded = recorder.stopAndEncodeBase64()
                 if (encoded.isNotBlank()) {
                     onSendVoice(
                         VoiceAnnouncement(
                             senderName = "Mom / Dad",
-                            textMessage = textMessage.trim(),
+                            textMessage = "",
                             audioPcmGzipBase64 = encoded,
                             sampleRate = VoiceRecorderHelper.SAMPLE_RATE
                         )
@@ -2420,33 +3288,27 @@ private fun VoiceCallDialog(
         }
     }
 
-    val quickCalls = remember {
-        listOf(
-            "It's dinner time, come on baby!",
-            "Come to your study room and do your homework!",
-            "Time to wash up and brush your teeth!",
-            "Come give Mom & Dad a hug!"
-        )
-    }
-
     AlertDialog(
         onDismissRequest = {
             recorder.cancel()
             onDismiss()
         },
-        title = { Text("🎙️ Call ${child.name} on Tablet", fontWeight = FontWeight.Bold) },
+        title = {
+            Text(
+                "🎙️ Call ${targetDeviceName ?: child.name}",
+                fontWeight = FontWeight.Bold
+            )
+        },
         text = {
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    "Record your real voice (plays loud & clear over YouTube/games!) OR tap Speak Text below.",
+                    "Tap to record your real voice (plays loud & clear over YouTube/games — she can tap 🎤 Talk Back to reply!).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                // Big Real Voice Record / Stop & Send Button
                 Button(
                     onClick = {
                         if (!isRecording) {
@@ -2471,7 +3333,7 @@ private fun VoiceCallDialog(
                                 onSendVoice(
                                     VoiceAnnouncement(
                                         senderName = "Mom / Dad",
-                                        textMessage = textMessage.trim(),
+                                        textMessage = "",
                                         audioPcmGzipBase64 = encoded,
                                         sampleRate = VoiceRecorderHelper.SAMPLE_RATE
                                     )
@@ -2486,7 +3348,7 @@ private fun VoiceCallDialog(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp)
+                        .height(58.dp)
                 ) {
                     Icon(Icons.Default.Mic, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
@@ -2496,50 +3358,224 @@ private fun VoiceCallDialog(
                         fontWeight = FontWeight.Bold
                     )
                 }
-
-                OutlinedTextField(
-                    value = textMessage,
-                    onValueChange = { textMessage = it },
-                    label = { Text("Banner Caption / Spoken Text") },
-                    minLines = 2,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Text("Quick Call Presets:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                quickCalls.forEach { preset ->
-                    OutlinedButton(
-                        onClick = { textMessage = preset },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(preset, style = MaterialTheme.typography.bodySmall)
-                    }
-                }
             }
         },
-        confirmButton = {
-            Button(
-                onClick = {
-                    if (textMessage.isNotBlank()) {
-                        recorder.cancel()
-                        onSendVoice(
-                            VoiceAnnouncement(
-                                senderName = "Mom / Dad",
-                                textMessage = textMessage.trim(),
-                                audioPcmGzipBase64 = ""
-                            )
-                        )
-                    }
-                },
-                enabled = !isRecording
-            ) {
-                Text("🔊 Speak Text")
-            }
-        },
+        confirmButton = {},
         dismissButton = {
             TextButton(onClick = {
                 recorder.cancel()
                 onDismiss()
-            }) { Text("Cancel") }
+            }) { Text("Close") }
+        }
+    )
+}
+
+/**
+ * Optional Parent App Lock Screen supporting Fingerprint, Face Unlock, Device PIN/Pattern/Password
+ * (via Android BiometricPrompt) PLUS CRayAdmin Parent PIN fallback!
+ */
+@Composable
+private fun AdminAppLockGate(
+    expectedParentPin: String,
+    onUnlocked: () -> Unit
+) {
+    val context = LocalContext.current
+    val activity = context as? FragmentActivity
+    var pinInput by remember { mutableStateOf("") }
+    var pinError by remember { mutableStateOf(false) }
+
+    fun launchBiometricOrDeviceLock() {
+        val act = activity ?: return
+        val bm = BiometricManager.from(act)
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        if (bm.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
+            Toast.makeText(act, "Use your CRayAdmin Parent PIN below", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val executor = ContextCompat.getMainExecutor(act)
+        val prompt = BiometricPrompt(
+            act,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    onUnlocked()
+                }
+            }
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Unlock CRayAdmin")
+            .setSubtitle("Verify with Fingerprint, Face, PIN, or Password")
+            .setAllowedAuthenticators(authenticators)
+            .build()
+        prompt.authenticate(info)
+    }
+
+    LaunchedEffect(Unit) {
+        launchBiometricOrDeviceLock()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Image(
+            painter = painterResource(com.cray.childcare.shared.R.drawable.cray_logo),
+            contentDescription = "CRay Logo",
+            modifier = Modifier
+                .size(72.dp)
+                .clip(RoundedCornerShape(16.dp))
+        )
+        Spacer(Modifier.height(16.dp))
+        Text("CRayAdmin Locked", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Verify with Fingerprint, Face Unlock, Device PIN/Password, or your Parent PIN.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(20.dp))
+        Button(
+            onClick = { launchBiometricOrDeviceLock() },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+        ) {
+            Text("🔐 Unlock with Fingerprint / Face / Device Lock", fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(18.dp))
+        OutlinedTextField(
+            value = pinInput,
+            onValueChange = {
+                pinInput = it.filter { c -> c.isDigit() }.take(6)
+                pinError = false
+            },
+            label = { Text("Or Enter Parent PIN") },
+            singleLine = true,
+            isError = pinError,
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (pinError) {
+            Text("Wrong Parent PIN!", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+        }
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = {
+                if (pinInput == expectedParentPin) {
+                    onUnlocked()
+                } else {
+                    pinError = true
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Unlock with Parent PIN")
+        }
+    }
+}
+
+/**
+ * Star / Chore Reward Dialog: parents award stars for good behavior / chores,
+ * and redeem 1 star for +minutesPerStar bonus screen time!
+ */
+@Composable
+private fun StarRewardsDialog(
+    child: ChildProfile,
+    onDismiss: () -> Unit,
+    onAwardStar: (String) -> Unit,
+    onRedeemStar: () -> Unit
+) {
+    var customReason by remember { mutableStateOf("") }
+    val chorePresets = remember {
+        listOf(
+            "📚 Finished homework neatly!",
+            "🧹 Cleaned room & toys!",
+            "🥦 Ate healthy meal!",
+            "🎹 Practiced reading / music!",
+            "💛 Helped Mom & Dad!"
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("⭐ ${child.name}'s Star Rewards", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF8E1)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            "⭐ ${child.starsBalance} Stars",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color(0xFFE65100)
+                        )
+                        Text(
+                            "1 Star = +${child.minutesPerStar} min bonus screen time",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF795548)
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = onRedeemStar,
+                            enabled = child.starsBalance > 0,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("🎁 Redeem 1 Star → +${child.minutesPerStar}m Bonus Time")
+                        }
+                    }
+                }
+
+                Text("Give +1 Star for:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                chorePresets.forEach { preset ->
+                    OutlinedButton(
+                        onClick = { onAwardStar(preset) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("⭐ $preset", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = customReason,
+                        onValueChange = { customReason = it },
+                        label = { Text("Custom chore / praise") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            onAwardStar(customReason.trim().ifBlank { "Great job!" })
+                            customReason = ""
+                        }
+                    ) { Text("+1 ⭐") }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
         }
     )
 }

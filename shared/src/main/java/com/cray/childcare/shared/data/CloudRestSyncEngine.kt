@@ -165,6 +165,7 @@ class CloudRestSyncEngine {
             "batteryPercent" to device.batteryPercent,
             "cameraMonitoringActive" to device.cameraMonitoringActive,
             "installedApps" to device.installedApps,
+            "mediaVolumePercent" to device.mediaVolumePercent,
             "dailyUsageDate" to device.dailyUsageDate,
             "dailyUsedSecondsByChild" to device.dailyUsedSecondsByChild,
             "dailySlotBitsByChild" to device.dailySlotBitsByChild
@@ -192,6 +193,18 @@ class CloudRestSyncEngine {
             "assignedChildName" to assignedChildName
         )
         return request("PATCH", "$base/families/$familyCode/devices/$deviceId.json", gson.toJson(payload))
+    }
+
+    fun patchDeviceCommand(
+        baseUrl: String,
+        familyCode: String,
+        deviceId: String,
+        command: com.cray.childcare.shared.model.DeviceRemoteCommand
+    ): CloudHttpResult {
+        val base = normalizeBaseUrl(baseUrl)
+        if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        val patch = mapOf("latestCommand" to command)
+        return request("PATCH", "$base/families/$familyCode/devices/$deviceId.json", gson.toJson(patch))
     }
 
     fun deleteDevice(baseUrl: String, familyCode: String, deviceId: String): CloudHttpResult {
@@ -278,7 +291,7 @@ class CloudRestSyncEngine {
             onStateFetched(
                 settingsObj,
                 children.sortedBy { it.name.lowercase() },
-                devices.sortedByDescending { it.lastSeenTimestamp },
+                devices.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId })),
                 logs.sortedByDescending { it.timestamp }.take(80)
             )
             res

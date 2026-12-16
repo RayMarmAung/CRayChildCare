@@ -13,6 +13,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -61,8 +64,13 @@ class LanSyncEngine(
         private const val TAG = "LanSyncEngine"
         const val HTTP_PORT = 48291
         const val UDP_PORT = 48292
+        const val CHILD_PEER_UDP_PORT = 48293
         private const val BEACON_PREFIX = "CRAY_ADMIN|"
         private const val DISCOVER_PREFIX = "CRAY_DISCOVER|"
+        private const val CHILD_SLOTS_PREFIX = "CRAY_SLOTS|"
+        private const val URGENT_SYNC_PREFIX = "CRAY_URGENT|"
+        private const val INSTANT_ACTION_PREFIX = "CRAY_ACT|"
+        private const val LOCK_ACK_PREFIX = "CRAY_ACK|"
     }
 
     private val gson = Gson()
@@ -72,12 +80,17 @@ class LanSyncEngine(
     private var beaconJob: Job? = null
     private var clientPollJob: Job? = null
     private var adminPeerSyncJob: Job? = null
+    private var childPeerSyncJob: Job? = null
     private var serverSocket: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
+    private var childPeerUdpSocket: DatagramSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
     /** All active CRayAdmin IPs discovered on Wi-Fi (ip -> lastSeenMs). Supports Mom + Dad + multiple admins! */
     private val discoveredAdminHosts = ConcurrentHashMap<String, Long>()
+
+    /** All child tablet IPs that recently talked to this CRayAdmin (ip -> lastSeenMs) for instant unicast UDP push! */
+    private val knownChildIps = ConcurrentHashMap<String, Long>()
 
     @Volatile
     var discoveredAdminHost: String? = null
@@ -174,7 +187,8 @@ class LanSyncEngine(
         onTimeIncrement: (LanTimeIncrementRequest) -> Unit,
         onActivityLog: (ActivityLog) -> Unit,
         onPeerAdminSnapshot: (LanSyncSnapshot) -> Unit = {},
-        onChildVoiceReply: (LanChildVoiceReplyRequest) -> Unit = {}
+        onChildVoiceReply: (LanChildVoiceReplyRequest) -> Unit = {},
+        onDeviceLockAck: (deviceId: String, isLocked: Boolean) -> Unit = { _, _ -> }
     ) {
         stop()
         acquireMulticastLock()
@@ -210,18 +224,21 @@ class LanSyncEngine(
             }
         }
 
-        // 2. UDP beacon broadcaster + discovery responder + peer-admin listener on port 48292
+        // 2. UDP beacon broadcaster + discovery responder + peer-admin + instant lock ACK listener on port 48292
         beaconJob = scope.launch {
             try {
                 val sock = DatagramSocket(UDP_PORT)
                 sock.broadcast = true
-                sock.soTimeout = 1500
+                sock.soTimeout = 500
                 udpSocket = sock
                 val buf = ByteArray(512)
+                var lastBeaconSentMs = 0L
 
                 while (isActive && !sock.isClosed) {
                     val code = familyCodeProvider().trim().uppercase()
-                    if (code.isNotBlank()) {
+                    val nowLoop = System.currentTimeMillis()
+                    if (code.isNotBlank() && nowLoop - lastBeaconSentMs >= 2000L) {
+                        lastBeaconSentMs = nowLoop
                         // Broadcast presence to local Wi-Fi subnet(s) and global broadcast
                         val msg = "$BEACON_PREFIX$code|$HTTP_PORT".toByteArray(Charsets.UTF_8)
                         for (bcastAddr in getBroadcastAddresses()) {
@@ -232,13 +249,23 @@ class LanSyncEngine(
                         }
                     }
 
-                    // Listen briefly for DISCOVER probes from Child devices OR beacons from Peer Admins (Mom/Dad)
+                    // Listen for DISCOVER probes, Peer Admin beacons, and instant CRAY_ACK lock confirmations!
                     try {
                         val rx = DatagramPacket(buf, buf.size)
                         sock.receive(rx)
                         val text = String(rx.data, 0, rx.length, Charsets.UTF_8).trim()
                         val senderIp = rx.address.hostAddress.orEmpty()
-                        if (text.startsWith(DISCOVER_PREFIX) && code.isNotBlank()) {
+                        if (text.startsWith(LOCK_ACK_PREFIX) && code.isNotBlank()) {
+                            // Format: CRAY_ACK|<familyCode>|<deviceId>|<1 or 0>
+                            val parts = text.removePrefix(LOCK_ACK_PREFIX).split("|", limit = 3)
+                            if (parts.size == 3 &&
+                                parts[0].equals(code, ignoreCase = true) &&
+                                parts[1].isNotBlank()
+                            ) {
+                                if (senderIp.isNotBlank()) knownChildIps[senderIp] = System.currentTimeMillis()
+                                onDeviceLockAck(parts[1], parts[2] == "1")
+                            }
+                        } else if (text.startsWith(DISCOVER_PREFIX) && code.isNotBlank()) {
                             val requestedCode = text.removePrefix(DISCOVER_PREFIX).trim().uppercase()
                             if (requestedCode == code) {
                                 val reply = "$BEACON_PREFIX$code|$HTTP_PORT".toByteArray(Charsets.UTF_8)
@@ -309,10 +336,88 @@ class LanSyncEngine(
         }
     }
 
-    /** Immediately pushes updated Admin settings/rules/locks to all peer Admin phones on Wi-Fi! */
+    /**
+     * Fires a tiny direct unicast+broadcast UDP command straight to all child tablets
+     * so Lock, Unlock, Stop App, Message, and Volume +/- execute in ~10ms like a TV remote!
+     */
+    fun sendInstantActionToChildren(
+        familyCode: String,
+        action: String,
+        targetId: String = "ALL",
+        commandId: String = System.currentTimeMillis().toString(),
+        payload: String = ""
+    ) {
+        val code = familyCode.trim().uppercase()
+        if (code.isBlank() || action.isBlank()) return
+        val id = targetId.ifBlank { "ALL" }
+        val cleanPayload = payload.replace("\n", " ").take(400)
+        scope.launch {
+            val msg = "$INSTANT_ACTION_PREFIX$code|$commandId|$action|$id|$cleanPayload".toByteArray(Charsets.UTF_8)
+            val now = System.currentTimeMillis()
+            knownChildIps.entries.removeIf { now - it.value > 10 * 60_000L }
+            val targetAddrs = linkedSetOf<InetAddress>()
+            for (childIp in knownChildIps.keys) {
+                try {
+                    targetAddrs.add(InetAddress.getByName(childIp))
+                } catch (_: Exception) {
+                }
+            }
+            targetAddrs.addAll(getBroadcastAddresses())
+
+            try {
+                DatagramSocket().use { ephemeral ->
+                    ephemeral.broadcast = true
+                    repeat(3) { attempt ->
+                        for (addr in targetAddrs) {
+                            try {
+                                ephemeral.send(DatagramPacket(msg, msg.size, addr, CHILD_PEER_UDP_PORT))
+                            } catch (_: Exception) {
+                            }
+                        }
+                        if (attempt < 2) delay(60L)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /** Immediately pushes updated Admin settings/rules/locks to all peer Admin phones AND wakes all Child tablets via unicast+broadcast UDP! */
     fun pushSnapshotToPeerAdmins(familyCode: String, snapshot: LanSyncSnapshot) {
         val code = familyCode.trim().uppercase()
         if (code.isBlank()) return
+        // 1. Fire instant UNICAST UDP wake directly to every known child tablet IP + subnet broadcast
+        //    using a dedicated ephemeral socket (zero lock contention with beaconJob.receive()!).
+        scope.launch {
+            val msg = "$URGENT_SYNC_PREFIX$code".toByteArray(Charsets.UTF_8)
+            val now = System.currentTimeMillis()
+            knownChildIps.entries.removeIf { now - it.value > 10 * 60_000L }
+            val targetAddrs = linkedSetOf<InetAddress>()
+            for (childIp in knownChildIps.keys) {
+                try {
+                    targetAddrs.add(InetAddress.getByName(childIp))
+                } catch (_: Exception) {
+                }
+            }
+            targetAddrs.addAll(getBroadcastAddresses())
+
+            try {
+                DatagramSocket().use { ephemeral ->
+                    ephemeral.broadcast = true
+                    repeat(2) { attempt ->
+                        for (addr in targetAddrs) {
+                            try {
+                                ephemeral.send(DatagramPacket(msg, msg.size, addr, CHILD_PEER_UDP_PORT))
+                            } catch (_: Exception) {
+                            }
+                        }
+                        if (attempt == 0) delay(90L)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        // 2. Push full snapshot to any peer CRayAdmin phones (Mom <-> Dad) in parallel
         val peers = getActiveAdminHosts()
         if (peers.isEmpty()) return
         val json = gson.toJson(snapshot)
@@ -326,7 +431,11 @@ class LanSyncEngine(
     fun startChildClient(
         familyCodeProvider: () -> String,
         manualHostIpProvider: () -> String,
-        onSnapshotReceived: (LanSyncSnapshot) -> Unit
+        onSnapshotReceived: (LanSyncSnapshot) -> Unit,
+        selfDeviceIdProvider: () -> String = { "" },
+        localSlotsProvider: () -> Pair<String, Map<String, String>> = { "" to emptyMap() },
+        onPeerChildSlotsReceived: (peerDeviceId: String, date: String, childId: String, encodedSlots: String) -> Unit = { _, _, _, _ -> },
+        onInstantActionReceived: (commandId: String, action: String, targetId: String, payload: String) -> Unit = { _, _, _, _ -> }
     ) {
         stop()
         acquireMulticastLock()
@@ -336,22 +445,49 @@ class LanSyncEngine(
             runChildEphemeralProbeLoop(familyCodeProvider, manualHostIpProvider)
         }
 
-        // 2. Poll ALL active Admin HTTP servers every 2 seconds and pick the newest state!
+        // 2. Direct Tablet-to-Tablet Peer Sync + Instant Admin Wake Listener (port 48293):
+        // Shares exact 5-second usage slot bitsets directly between a child's 2+ tablets on Wi-Fi
+        // AND reacts in ~100ms when CRayAdmin broadcasts CRAY_URGENT for instant Lock/Unlock!
+        childPeerSyncJob = scope.launch {
+            runChildPeerSlotSyncLoop(
+                familyCodeProvider = familyCodeProvider,
+                manualHostIpProvider = manualHostIpProvider,
+                selfDeviceIdProvider = selfDeviceIdProvider,
+                localSlotsProvider = localSlotsProvider,
+                onPeerChildSlotsReceived = onPeerChildSlotsReceived,
+                onInstantActionReceived = onInstantActionReceived,
+                onUrgentAdminSync = { senderIp ->
+                    recordAdminHost(senderIp)
+                    scope.launch {
+                        val code = familyCodeProvider().trim().uppercase()
+                        if (code.isNotBlank() && senderIp.isNotBlank()) {
+                            val snap = fetchSnapshot(senderIp, code)
+                            if (snap != null) {
+                                isConnectedToLanHost = true
+                                onSnapshotReceived(snap)
+                            }
+                        }
+                    }
+                }
+            )
+        }
+
+        // 3. Poll ALL active Admin HTTP servers IN PARALLEL every 1.5s so a sleeping 2nd Admin never slows down the active one!
         clientPollJob = scope.launch {
             while (isActive) {
                 val code = familyCodeProvider().trim().uppercase()
                 val hosts = getActiveAdminHosts(manualHostIpProvider())
                 if (code.isNotBlank() && hosts.isNotEmpty()) {
-                    var bestSnap: LanSyncSnapshot? = null
-                    for (hostIp in hosts) {
-                        val snap = fetchSnapshot(hostIp, code)
-                        if (snap != null) {
-                            recordAdminHost(hostIp)
-                            if (bestSnap == null || snap.adminUpdatedAt > bestSnap.adminUpdatedAt) {
-                                bestSnap = snap
+                    val results = coroutineScope {
+                        hosts.map { hostIp ->
+                            async(Dispatchers.IO) {
+                                val snap = fetchSnapshot(hostIp, code)
+                                if (snap != null) recordAdminHost(hostIp)
+                                snap
                             }
-                        }
+                        }.awaitAll().filterNotNull()
                     }
+                    val bestSnap = results.maxByOrNull { it.adminUpdatedAt }
                     if (bestSnap != null) {
                         isConnectedToLanHost = true
                         onSnapshotReceived(bestSnap)
@@ -361,8 +497,103 @@ class LanSyncEngine(
                 } else {
                     isConnectedToLanHost = false
                 }
-                delay(2000L)
+                delay(1500L)
             }
+        }
+    }
+
+    private suspend fun runChildPeerSlotSyncLoop(
+        familyCodeProvider: () -> String,
+        manualHostIpProvider: () -> String,
+        selfDeviceIdProvider: () -> String,
+        localSlotsProvider: () -> Pair<String, Map<String, String>>,
+        onPeerChildSlotsReceived: (peerDeviceId: String, date: String, childId: String, encodedSlots: String) -> Unit,
+        onInstantActionReceived: (commandId: String, action: String, targetId: String, payload: String) -> Unit = { _, _, _, _ -> },
+        onUrgentAdminSync: (senderIp: String) -> Unit = {}
+    ) {
+        try {
+            val sock = DatagramSocket(null).apply {
+                reuseAddress = true
+                broadcast = true
+                soTimeout = 1500
+                bind(java.net.InetSocketAddress(CHILD_PEER_UDP_PORT))
+            }
+            childPeerUdpSocket = sock
+            val buf = ByteArray(2048)
+            var lastBroadcastMs = 0L
+            var lastUrgentSyncMs = 0L
+            var lastActionNonce = ""
+
+            while (scope.isActive && !sock.isClosed) {
+                val code = familyCodeProvider().trim().uppercase()
+                val selfId = selfDeviceIdProvider().trim()
+                val now = System.currentTimeMillis()
+
+                // Broadcast our compact (~80 byte) 5-second slot bitsets every 8s to peer tablets
+                if (code.isNotBlank() && selfId.isNotBlank() && now - lastBroadcastMs >= 8000L) {
+                    lastBroadcastMs = now
+                    val (dateStr, slotsMap) = localSlotsProvider()
+                    if (dateStr.isNotBlank() && slotsMap.isNotEmpty()) {
+                        for ((childId, encoded) in slotsMap) {
+                            if (encoded.isBlank()) continue
+                            val packetText = "$CHILD_SLOTS_PREFIX$code|$selfId|$dateStr|$childId|$encoded"
+                            val bytes = packetText.toByteArray(Charsets.UTF_8)
+                            if (bytes.size <= 1400) {
+                                for (bcastAddr in getBroadcastAddresses()) {
+                                    try {
+                                        sock.send(DatagramPacket(bytes, bytes.size, bcastAddr, CHILD_PEER_UDP_PORT))
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Listen for peer tablets' slot broadcasts OR instant CRAY_URGENT wake from CRayAdmin!
+                try {
+                    val rx = DatagramPacket(buf, buf.size)
+                    sock.receive(rx)
+                    val text = String(rx.data, 0, rx.length, Charsets.UTF_8).trim()
+                    if (text.startsWith(INSTANT_ACTION_PREFIX) && code.isNotBlank()) {
+                        // Format: CRAY_ACT|<familyCode>|<commandId>|<action>|<targetId>|<payload>
+                        val parts = text.removePrefix(INSTANT_ACTION_PREFIX).split("|", limit = 5)
+                        if (parts.size >= 4 &&
+                            parts[0].equals(code, ignoreCase = true) &&
+                            parts[1] != lastActionNonce
+                        ) {
+                            lastActionNonce = parts[1]
+                            val senderIp = rx.address.hostAddress.orEmpty()
+                            if (senderIp.isNotBlank()) recordAdminHost(senderIp)
+                            val payload = if (parts.size >= 5) parts[4] else ""
+                            onInstantActionReceived(parts[1], parts[2], parts[3], payload)
+                        }
+                    } else if (text.startsWith(URGENT_SYNC_PREFIX) && code.isNotBlank()) {
+                        val reqCode = text.removePrefix(URGENT_SYNC_PREFIX).trim().uppercase()
+                        val rxNow = System.currentTimeMillis()
+                        if (reqCode == code && rxNow - lastUrgentSyncMs >= 250L) {
+                            lastUrgentSyncMs = rxNow
+                            val senderIp = rx.address.hostAddress.orEmpty()
+                            if (senderIp.isNotBlank()) {
+                                onUrgentAdminSync(senderIp)
+                            }
+                        }
+                    } else if (text.startsWith(CHILD_SLOTS_PREFIX) && code.isNotBlank()) {
+                        val parts = text.removePrefix(CHILD_SLOTS_PREFIX).split("|", limit = 5)
+                        if (parts.size == 5 &&
+                            parts[0].equals(code, ignoreCase = true) &&
+                            parts[1].isNotBlank() &&
+                            parts[1] != selfId
+                        ) {
+                            onPeerChildSlotsReceived(parts[1], parts[2], parts[3], parts[4])
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Normal receive timeout -> loop
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Child peer slot sync stopped: ${e.message}")
         }
     }
 
@@ -420,6 +651,46 @@ class LanSyncEngine(
         }
     }
 
+    /**
+     * Fires a tiny (~25 byte) direct UDP ACK packet from Child -> Admin(s) on port 48292
+     * the instant the lock screen is shown or dismissed (~10ms closed-loop confirmation!).
+     */
+    fun sendLockAckToAdmins(
+        familyCode: String,
+        manualHostIp: String,
+        deviceId: String,
+        isLocked: Boolean
+    ) {
+        val code = familyCode.trim().uppercase()
+        if (code.isBlank() || deviceId.isBlank()) return
+        scope.launch {
+            try {
+                val payload = "$LOCK_ACK_PREFIX$code|$deviceId|${if (isLocked) "1" else "0"}".toByteArray(Charsets.UTF_8)
+                val hosts = getActiveAdminHosts(manualHostIp)
+                val bcasts = getBroadcastAddresses()
+                DatagramSocket().use { sock ->
+                    sock.broadcast = true
+                    repeat(2) { attempt ->
+                        for (ip in hosts) {
+                            try {
+                                sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName(ip), UDP_PORT))
+                            } catch (_: Exception) {
+                            }
+                        }
+                        for (bcast in bcasts) {
+                            try {
+                                sock.send(DatagramPacket(payload, payload.size, bcast, UDP_PORT))
+                            } catch (_: Exception) {
+                            }
+                        }
+                        if (attempt == 0) delay(60L)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun pushDeviceHeartbeat(familyCode: String, manualHostIp: String, device: ManagedDevice): Boolean {
         val hosts = getActiveAdminHosts(manualHostIp)
         if (hosts.isEmpty() || familyCode.isBlank()) return false
@@ -472,8 +743,8 @@ class LanSyncEngine(
         return try {
             val conn = (URL("http://$hostIp:$HTTP_PORT/sync?code=$familyCode").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 2500
-                readTimeout = 2500
+                connectTimeout = 900
+                readTimeout = 1500
             }
             val code = conn.responseCode
             val body = if (code == 200) conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() } else null
@@ -489,8 +760,8 @@ class LanSyncEngine(
             val bytes = json.toByteArray(Charsets.UTF_8)
             val conn = (URL("http://$hostIp:$HTTP_PORT$path").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 2500
-                readTimeout = 2500
+                connectTimeout = 900
+                readTimeout = 1500
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 setRequestProperty("Content-Length", bytes.size.toString())
@@ -512,7 +783,8 @@ class LanSyncEngine(
         onTimeIncrement: (LanTimeIncrementRequest) -> Unit,
         onActivityLog: (ActivityLog) -> Unit,
         onPeerAdminSnapshot: (LanSyncSnapshot) -> Unit = {},
-        onChildVoiceReply: (LanChildVoiceReplyRequest) -> Unit = {}
+        onChildVoiceReply: (LanChildVoiceReplyRequest) -> Unit = {},
+        onDeviceLockAck: (deviceId: String, isLocked: Boolean) -> Unit = { _, _ -> }
     ) {
         socket.use { s ->
             try {
@@ -554,6 +826,12 @@ class LanSyncEngine(
                 } else ""
 
                 val route = fullPath.substringBefore("?")
+                // Record child tablet's unicast IP on every /sync, /device, /time, /log request for instant Lock/Unlock UDP push!
+                if (route == "/sync" || route == "/device" || route == "/time" || route == "/log") {
+                    s.inetAddress?.hostAddress?.takeIf { it.isNotBlank() }?.let { ip ->
+                        knownChildIps[ip] = System.currentTimeMillis()
+                    }
+                }
                 when {
                     method == "GET" && route == "/sync" -> {
                         val json = gson.toJson(snapshotProvider())
@@ -647,6 +925,7 @@ class LanSyncEngine(
         beaconJob?.cancel()
         clientPollJob?.cancel()
         adminPeerSyncJob?.cancel()
+        childPeerSyncJob?.cancel()
         try {
             serverSocket?.close()
         } catch (_: Exception) {
@@ -656,11 +935,16 @@ class LanSyncEngine(
         } catch (_: Exception) {
         }
         try {
+            childPeerUdpSocket?.close()
+        } catch (_: Exception) {
+        }
+        try {
             multicastLock?.release()
         } catch (_: Exception) {
         }
         serverSocket = null
         udpSocket = null
+        childPeerUdpSocket = null
         multicastLock = null
         isConnectedToLanHost = false
     }

@@ -51,7 +51,8 @@ data class VoiceAnnouncement(
     val textMessage: String = "",
     val audioPcmGzipBase64: String = "",
     val sampleRate: Int = 8000,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val targetDeviceId: String = ""
 )
 
 enum class RewardMode(val displayName: String) {
@@ -70,11 +71,44 @@ data class ReviewSheet(
     fun isReady(): Boolean = pageImageBase64.isNotBlank() && answerKey.isNotEmpty()
 }
 
+data class AllowedTimeWindow(
+    val startHour: Int = 7,
+    val startMinute: Int = 0,
+    val endHour: Int = 10,
+    val endMinute: Int = 0
+) {
+    fun contains(now: LocalTime = LocalTime.now()): Boolean {
+        val curMin = now.hour * 60 + now.minute
+        val startMin = startHour.coerceIn(0, 23) * 60 + startMinute.coerceIn(0, 59)
+        val endMin = endHour.coerceIn(0, 23) * 60 + endMinute.coerceIn(0, 59)
+        return if (startMin <= endMin) {
+            curMin in startMin until endMin
+        } else {
+            curMin >= startMin || curMin < endMin
+        }
+    }
+
+    fun formatted(): String = "${format12h(startHour, startMinute)} – ${format12h(endHour, endMinute)}"
+
+    companion object {
+        fun format12h(h: Int, m: Int = 0): String {
+            val amPm = if (h < 12) "AM" else "PM"
+            val h12 = when {
+                h == 0 -> 12
+                h > 12 -> h - 12
+                else -> h
+            }
+            return if (m == 0) "$h12 $amPm" else String.format("%d:%02d %s", h12, m, amPm)
+        }
+    }
+}
+
 data class ChildProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "",
     val avatarColorHex: Long = 0xFF6C63FF,
     val dailyLimitMinutes: Int = 60,
+    val perDayLimitMinutes: Map<String, Int> = emptyMap(),
     val usedSecondsToday: Long = 0L,
     val bonusMinutesToday: Int = 0,
     val bedtimeEnabled: Boolean = true,
@@ -82,7 +116,15 @@ data class ChildProfile(
     val bedtimeStartMinute: Int = 0,
     val bedtimeEndHour: Int = 7,
     val bedtimeEndMinute: Int = 0,
+    val weekendBedtimeEnabled: Boolean = false,
+    val weekendBedtimeStartHour: Int = 22,
+    val weekendBedtimeEndHour: Int = 8,
+    val allowedTimeWindowsEnabled: Boolean = false,
+    val allowedTimeWindows: List<AllowedTimeWindow> = emptyList(),
     val forceLocked: Boolean = false,
+    val starsBalance: Int = 0,
+    val minutesPerStar: Int = 10,
+    val usageResetAtMs: Long = 0L,
     val mockingMessage: String = "Haha! Time's up! Go play outside!",
     val mockingStyle: MockingStyle = MockingStyle.TONGUE_OUT,
     val lockWallpaper: LockWallpaper = LockWallpaper.PINK_CHICKS,
@@ -139,8 +181,21 @@ data class ChildProfile(
         return if (lastUpdatedDate == today) bonusMinutesToday else 0
     }
 
-    fun totalAllowedSeconds(): Long {
-        return (dailyLimitMinutes + effectiveBonusMinutesToday()).coerceAtLeast(1) * 60L
+    fun effectiveDailyLimitMinutes(date: LocalDate = LocalDate.now()): Int {
+        val key = when (date.dayOfWeek) {
+            java.time.DayOfWeek.MONDAY -> "MON"
+            java.time.DayOfWeek.TUESDAY -> "TUE"
+            java.time.DayOfWeek.WEDNESDAY -> "WED"
+            java.time.DayOfWeek.THURSDAY -> "THU"
+            java.time.DayOfWeek.FRIDAY -> "FRI"
+            java.time.DayOfWeek.SATURDAY -> "SAT"
+            java.time.DayOfWeek.SUNDAY -> "SUN"
+        }
+        return (perDayLimitMinutes[key] ?: dailyLimitMinutes).coerceIn(15, 360)
+    }
+
+    fun totalAllowedSeconds(date: LocalDate = LocalDate.now()): Long {
+        return (effectiveDailyLimitMinutes(date) + effectiveBonusMinutesToday()).coerceAtLeast(1) * 60L
     }
 
     fun remainingSeconds(): Long {
@@ -155,21 +210,35 @@ data class ChildProfile(
 
     fun isTimeUp(): Boolean = effectiveUsedSecondsToday() >= totalAllowedSeconds()
 
-    fun isBedtimeNow(now: LocalTime = LocalTime.now()): Boolean {
+    fun isBedtimeNow(now: LocalTime = LocalTime.now(), date: LocalDate = LocalDate.now()): Boolean {
         if (!bedtimeEnabled) return false
-        val start = LocalTime.of(bedtimeStartHour.coerceIn(0, 23), bedtimeStartMinute.coerceIn(0, 59))
-        val end = LocalTime.of(bedtimeEndHour.coerceIn(0, 23), bedtimeEndMinute.coerceIn(0, 59))
+        val dow = date.dayOfWeek
+        val isWeekendEvening = weekendBedtimeEnabled &&
+            (dow == java.time.DayOfWeek.FRIDAY || dow == java.time.DayOfWeek.SATURDAY)
+        val isWeekendMorning = weekendBedtimeEnabled &&
+            (dow == java.time.DayOfWeek.SATURDAY || dow == java.time.DayOfWeek.SUNDAY)
+
+        val startH = if (isWeekendEvening) weekendBedtimeStartHour else bedtimeStartHour
+        val endH = if (isWeekendMorning) weekendBedtimeEndHour else bedtimeEndHour
+        val start = LocalTime.of(startH.coerceIn(0, 23), bedtimeStartMinute.coerceIn(0, 59))
+        val end = LocalTime.of(endH.coerceIn(0, 23), bedtimeEndMinute.coerceIn(0, 59))
         return if (start.isAfter(end)) {
-            // Overnight window e.g. 21:00 -> 07:00
+            // Overnight window e.g. 21:00 -> 07:00 (or Fri/Sat 22:00 -> Sat/Sun 08:00)
             !now.isBefore(start) || now.isBefore(end)
         } else {
             !now.isBefore(start) && now.isBefore(end)
         }
     }
 
+    fun isOutsideAllowedWindows(now: LocalTime = LocalTime.now()): Boolean {
+        if (!allowedTimeWindowsEnabled || allowedTimeWindows.isEmpty()) return false
+        return allowedTimeWindows.none { it.contains(now) }
+    }
+
     fun currentLockReason(): LockReason = when {
         forceLocked -> LockReason.REMOTE_LOCK
         isBedtimeNow() -> LockReason.BEDTIME
+        isOutsideAllowedWindows() -> LockReason.BEDTIME
         isTimeUp() -> LockReason.TIME_UP
         else -> LockReason.NONE
     }
@@ -188,8 +257,8 @@ data class ChildProfile(
         }
     }
 
-    fun formattedAllowedTime(): String {
-        val totalMins = dailyLimitMinutes + effectiveBonusMinutesToday()
+    fun formattedAllowedTime(date: LocalDate = LocalDate.now()): String {
+        val totalMins = effectiveDailyLimitMinutes(date) + effectiveBonusMinutesToday()
         val hrs = totalMins / 60
         val remMins = totalMins % 60
         return if (hrs > 0 && remMins > 0) "${hrs}h ${remMins}m"
@@ -197,6 +266,22 @@ data class ChildProfile(
         else "${totalMins}m"
     }
 }
+
+enum class DeviceCommandType {
+    NONE,
+    STOP_CURRENT_APP,
+    VOLUME_UP,
+    VOLUME_DOWN,
+    VOLUME_MUTE,
+    SHOW_MESSAGE
+}
+
+data class DeviceRemoteCommand(
+    val id: String = UUID.randomUUID().toString(),
+    val type: DeviceCommandType = DeviceCommandType.NONE,
+    val message: String = "",
+    val timestamp: Long = System.currentTimeMillis()
+)
 
 data class ManagedDevice(
     val deviceId: String = "",
@@ -217,11 +302,13 @@ data class ManagedDevice(
     val assignedChildName: String? = null,
     val iconHidden: Boolean = false,
     val installedApps: List<InstalledAppInfo> = emptyList(),
+    val mediaVolumePercent: Int = -1,
+    val latestCommand: DeviceRemoteCommand? = null,
     val dailyUsageDate: String = LocalDate.now().toString(),
     val dailyUsedSecondsByChild: Map<String, Long> = emptyMap(),
     val dailySlotBitsByChild: Map<String, String> = emptyMap()
 ) {
-    fun isOnline(): Boolean = (System.currentTimeMillis() - lastSeenTimestamp) < 120_000L
+    fun isOnline(): Boolean = (System.currentTimeMillis() - lastSeenTimestamp) < 180_000L
 }
 
 enum class ActivityEventType {
