@@ -7,6 +7,7 @@ import com.cray.childcare.shared.model.ActivityLog
 import com.cray.childcare.shared.model.ChildProfile
 import com.cray.childcare.shared.model.FamilySettings
 import com.cray.childcare.shared.model.ManagedDevice
+import com.cray.childcare.shared.model.VoiceAnnouncement
 import com.google.gson.Gson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,18 +27,25 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 data class LanSyncSnapshot(
     val settings: FamilySettings = FamilySettings(),
     val children: List<ChildProfile> = emptyList(),
     val devices: List<ManagedDevice> = emptyList(),
-    val logs: List<ActivityLog> = emptyList()
+    val logs: List<ActivityLog> = emptyList(),
+    val adminUpdatedAt: Long = 0L
 )
 
 data class LanTimeIncrementRequest(
     val childId: String = "",
     val deltaSeconds: Long = 0L,
     val foregroundPackage: String = ""
+)
+
+data class LanChildVoiceReplyRequest(
+    val childId: String = "",
+    val reply: VoiceAnnouncement = VoiceAnnouncement()
 )
 
 /**
@@ -63,9 +71,13 @@ class LanSyncEngine(
     private var serverJob: Job? = null
     private var beaconJob: Job? = null
     private var clientPollJob: Job? = null
+    private var adminPeerSyncJob: Job? = null
     private var serverSocket: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+
+    /** All active CRayAdmin IPs discovered on Wi-Fi (ip -> lastSeenMs). Supports Mom + Dad + multiple admins! */
+    private val discoveredAdminHosts = ConcurrentHashMap<String, Long>()
 
     @Volatile
     var discoveredAdminHost: String? = null
@@ -74,6 +86,41 @@ class LanSyncEngine(
     @Volatile
     var isConnectedToLanHost: Boolean = false
         private set
+
+    fun getActiveAdminHosts(manualHostIp: String = ""): List<String> {
+        val now = System.currentTimeMillis()
+        // Keep admins heard from within the last 45 seconds
+        discoveredAdminHosts.entries.removeIf { now - it.value > 45_000L }
+        val result = linkedSetOf<String>()
+        val manual = manualHostIp.trim()
+        if (manual.isNotBlank()) {
+            // Support comma-separated manual IPs too (e.g. "192.168.1.10, 192.168.1.20")
+            manual.split(",", ";", " ")
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .forEach { result.add(it) }
+        }
+        result.addAll(discoveredAdminHosts.keys)
+        return result.toList()
+    }
+
+    fun getDiscoveredAdminHostsSummary(manualHostIp: String = ""): String {
+        val hosts = getActiveAdminHosts(manualHostIp)
+        return when {
+            hosts.isEmpty() -> ""
+            hosts.size == 1 -> hosts.first()
+            else -> "${hosts.size} Admins (${hosts.joinToString(", ")})"
+        }
+    }
+
+    private fun recordAdminHost(ip: String?) {
+        val clean = ip?.trim().orEmpty()
+        if (clean.isBlank()) return
+        val selfIp = getLocalWifiIpAddress()
+        if (isAdminHost && clean == selfIp) return
+        discoveredAdminHosts[clean] = System.currentTimeMillis()
+        discoveredAdminHost = clean
+    }
 
     fun getBroadcastAddresses(): List<InetAddress> {
         val result = mutableListOf<InetAddress>()
@@ -125,7 +172,9 @@ class LanSyncEngine(
         snapshotProvider: () -> LanSyncSnapshot,
         onDeviceHeartbeat: (ManagedDevice) -> Unit,
         onTimeIncrement: (LanTimeIncrementRequest) -> Unit,
-        onActivityLog: (ActivityLog) -> Unit
+        onActivityLog: (ActivityLog) -> Unit,
+        onPeerAdminSnapshot: (LanSyncSnapshot) -> Unit = {},
+        onChildVoiceReply: (LanChildVoiceReplyRequest) -> Unit = {}
     ) {
         stop()
         acquireMulticastLock()
@@ -150,7 +199,9 @@ class LanSyncEngine(
                             snapshotProvider,
                             onDeviceHeartbeat,
                             onTimeIncrement,
-                            onActivityLog
+                            onActivityLog,
+                            onPeerAdminSnapshot,
+                            onChildVoiceReply
                         )
                     }
                 }
@@ -159,12 +210,12 @@ class LanSyncEngine(
             }
         }
 
-        // 2. UDP beacon broadcaster + discovery responder on port 48292
+        // 2. UDP beacon broadcaster + discovery responder + peer-admin listener on port 48292
         beaconJob = scope.launch {
             try {
                 val sock = DatagramSocket(UDP_PORT)
                 sock.broadcast = true
-                sock.soTimeout = 2000
+                sock.soTimeout = 1500
                 udpSocket = sock
                 val buf = ByteArray(512)
 
@@ -181,24 +232,93 @@ class LanSyncEngine(
                         }
                     }
 
-                    // Listen briefly for direct DISCOVER probes from Child devices
+                    // Listen briefly for DISCOVER probes from Child devices OR beacons from Peer Admins (Mom/Dad)
                     try {
                         val rx = DatagramPacket(buf, buf.size)
                         sock.receive(rx)
                         val text = String(rx.data, 0, rx.length, Charsets.UTF_8).trim()
+                        val senderIp = rx.address.hostAddress.orEmpty()
                         if (text.startsWith(DISCOVER_PREFIX) && code.isNotBlank()) {
                             val requestedCode = text.removePrefix(DISCOVER_PREFIX).trim().uppercase()
                             if (requestedCode == code) {
                                 val reply = "$BEACON_PREFIX$code|$HTTP_PORT".toByteArray(Charsets.UTF_8)
                                 sock.send(DatagramPacket(reply, reply.size, rx.address, rx.port))
                             }
+                        } else if (text.startsWith(BEACON_PREFIX) && code.isNotBlank()) {
+                            val parts = text.removePrefix(BEACON_PREFIX).split("|")
+                            if (parts.isNotEmpty() && parts[0].equals(code, ignoreCase = true)) {
+                                recordAdminHost(senderIp)
+                            }
                         }
                     } catch (_: Exception) {
-                        // Receive timeout every 2s -> loop to send next beacon
+                        // Receive timeout -> loop to send next beacon
                     }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Admin UDP beacon error: ${e.message}")
+            }
+        }
+
+        // 3. Peer-Admin Sync Loop: keeps Mom's & Dad's CRayAdmin phones automatically in sync over Wi-Fi!
+        adminPeerSyncJob = scope.launch {
+            while (isActive) {
+                val code = familyCodeProvider().trim().uppercase()
+                val peers = getActiveAdminHosts()
+                if (code.isNotBlank() && peers.isNotEmpty()) {
+                    for (peerIp in peers) {
+                        val snap = fetchSnapshot(peerIp, code)
+                        if (snap != null) {
+                            onPeerAdminSnapshot(snap)
+                        }
+                    }
+                }
+                delay(3000L)
+            }
+        }
+    }
+
+    /** Immediately broadcasts a UDP presence beacon and pulls fresh snapshots from all peer Admins. */
+    fun triggerImmediateAdminRefresh(
+        familyCode: String,
+        onPeerAdminSnapshot: (LanSyncSnapshot) -> Unit
+    ) {
+        val code = familyCode.trim().uppercase()
+        if (code.isBlank()) return
+        scope.launch {
+            // 1. Send immediate UDP beacon so child devices & peer admins discover us right away
+            try {
+                val msg = "$BEACON_PREFIX$code|$HTTP_PORT".toByteArray(Charsets.UTF_8)
+                val sock = udpSocket
+                if (sock != null && !sock.isClosed) {
+                    for (bcastAddr in getBroadcastAddresses()) {
+                        try {
+                            sock.send(DatagramPacket(msg, msg.size, bcastAddr, UDP_PORT))
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            // 2. Pull fresh snapshots from all discovered peer Admin phones immediately
+            for (peerIp in getActiveAdminHosts()) {
+                val snap = fetchSnapshot(peerIp, code)
+                if (snap != null) {
+                    onPeerAdminSnapshot(snap)
+                }
+            }
+        }
+    }
+
+    /** Immediately pushes updated Admin settings/rules/locks to all peer Admin phones on Wi-Fi! */
+    fun pushSnapshotToPeerAdmins(familyCode: String, snapshot: LanSyncSnapshot) {
+        val code = familyCode.trim().uppercase()
+        if (code.isBlank()) return
+        val peers = getActiveAdminHosts()
+        if (peers.isEmpty()) return
+        val json = gson.toJson(snapshot)
+        for (peerIp in peers) {
+            scope.launch {
+                postJson(peerIp, "/admin-sync?code=$code", json)
             }
         }
     }
@@ -216,17 +336,25 @@ class LanSyncEngine(
             runChildEphemeralProbeLoop(familyCodeProvider, manualHostIpProvider)
         }
 
-        // 2. Poll Admin HTTP server every 2 seconds for instant lock/unlock/text/rules sync
+        // 2. Poll ALL active Admin HTTP servers every 2 seconds and pick the newest state!
         clientPollJob = scope.launch {
             while (isActive) {
                 val code = familyCodeProvider().trim().uppercase()
-                val manual = manualHostIpProvider().trim()
-                val hostIp = manual.ifBlank { discoveredAdminHost.orEmpty() }
-                if (code.isNotBlank() && hostIp.isNotBlank()) {
-                    val snap = fetchSnapshot(hostIp, code)
-                    if (snap != null) {
+                val hosts = getActiveAdminHosts(manualHostIpProvider())
+                if (code.isNotBlank() && hosts.isNotEmpty()) {
+                    var bestSnap: LanSyncSnapshot? = null
+                    for (hostIp in hosts) {
+                        val snap = fetchSnapshot(hostIp, code)
+                        if (snap != null) {
+                            recordAdminHost(hostIp)
+                            if (bestSnap == null || snap.adminUpdatedAt > bestSnap.adminUpdatedAt) {
+                                bestSnap = snap
+                            }
+                        }
+                    }
+                    if (bestSnap != null) {
                         isConnectedToLanHost = true
-                        onSnapshotReceived(snap)
+                        onSnapshotReceived(bestSnap)
                     } else {
                         isConnectedToLanHost = false
                     }
@@ -245,12 +373,17 @@ class LanSyncEngine(
         try {
             val sock = DatagramSocket()
             sock.broadcast = true
-            sock.soTimeout = 2500
+            sock.soTimeout = 700
             udpSocket = sock
             val buf = ByteArray(512)
             while (scope.isActive && !sock.isClosed) {
                 val manual = manualHostIpProvider().trim()
-                if (manual.isNotBlank()) discoveredAdminHost = manual
+                if (manual.isNotBlank()) {
+                    manual.split(",", ";", " ")
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                        .forEach { recordAdminHost(it) }
+                }
                 val code = familyCodeProvider().trim().uppercase()
                 if (code.isNotBlank()) {
                     try {
@@ -261,13 +394,21 @@ class LanSyncEngine(
                             } catch (_: Exception) {
                             }
                         }
-                        val rx = DatagramPacket(buf, buf.size)
-                        sock.receive(rx)
-                        val text = String(rx.data, 0, rx.length, Charsets.UTF_8).trim()
-                        if (text.startsWith(BEACON_PREFIX)) {
-                            val parts = text.removePrefix(BEACON_PREFIX).split("|")
-                            if (parts.isNotEmpty() && parts[0].equals(code, ignoreCase = true)) {
-                                rx.address.hostAddress?.let { discoveredAdminHost = it }
+                        // Drain multiple replies so BOTH Mom's phone AND Dad's phone are discovered!
+                        val deadline = System.currentTimeMillis() + 1400L
+                        while (System.currentTimeMillis() < deadline && scope.isActive) {
+                            try {
+                                val rx = DatagramPacket(buf, buf.size)
+                                sock.receive(rx)
+                                val text = String(rx.data, 0, rx.length, Charsets.UTF_8).trim()
+                                if (text.startsWith(BEACON_PREFIX)) {
+                                    val parts = text.removePrefix(BEACON_PREFIX).split("|")
+                                    if (parts.isNotEmpty() && parts[0].equals(code, ignoreCase = true)) {
+                                        recordAdminHost(rx.address.hostAddress)
+                                    }
+                                }
+                            } catch (_: Exception) {
+                                break
                             }
                         }
                     } catch (_: Exception) {
@@ -280,21 +421,51 @@ class LanSyncEngine(
     }
 
     fun pushDeviceHeartbeat(familyCode: String, manualHostIp: String, device: ManagedDevice): Boolean {
-        val hostIp = manualHostIp.trim().ifBlank { discoveredAdminHost.orEmpty() }
-        if (hostIp.isBlank() || familyCode.isBlank()) return false
-        return postJson(hostIp, "/device?code=${familyCode.trim().uppercase()}", gson.toJson(device))
+        val hosts = getActiveAdminHosts(manualHostIp)
+        if (hosts.isEmpty() || familyCode.isBlank()) return false
+        val path = "/device?code=${familyCode.trim().uppercase()}"
+        val json = gson.toJson(device)
+        var anyOk = false
+        for (hostIp in hosts) {
+            if (postJson(hostIp, path, json)) anyOk = true
+        }
+        return anyOk
     }
 
     fun pushTimeIncrement(familyCode: String, manualHostIp: String, req: LanTimeIncrementRequest): Boolean {
-        val hostIp = manualHostIp.trim().ifBlank { discoveredAdminHost.orEmpty() }
-        if (hostIp.isBlank() || familyCode.isBlank()) return false
-        return postJson(hostIp, "/time?code=${familyCode.trim().uppercase()}", gson.toJson(req))
+        val hosts = getActiveAdminHosts(manualHostIp)
+        if (hosts.isEmpty() || familyCode.isBlank()) return false
+        val path = "/time?code=${familyCode.trim().uppercase()}"
+        val json = gson.toJson(req)
+        var anyOk = false
+        for (hostIp in hosts) {
+            if (postJson(hostIp, path, json)) anyOk = true
+        }
+        return anyOk
     }
 
     fun pushActivityLog(familyCode: String, manualHostIp: String, log: ActivityLog): Boolean {
-        val hostIp = manualHostIp.trim().ifBlank { discoveredAdminHost.orEmpty() }
-        if (hostIp.isBlank() || familyCode.isBlank()) return false
-        return postJson(hostIp, "/log?code=${familyCode.trim().uppercase()}", gson.toJson(log))
+        val hosts = getActiveAdminHosts(manualHostIp)
+        if (hosts.isEmpty() || familyCode.isBlank()) return false
+        val path = "/log?code=${familyCode.trim().uppercase()}"
+        val json = gson.toJson(log)
+        var anyOk = false
+        for (hostIp in hosts) {
+            if (postJson(hostIp, path, json)) anyOk = true
+        }
+        return anyOk
+    }
+
+    fun pushChildVoiceReply(familyCode: String, manualHostIp: String, req: LanChildVoiceReplyRequest): Boolean {
+        val hosts = getActiveAdminHosts(manualHostIp)
+        if (hosts.isEmpty() || familyCode.isBlank()) return false
+        val path = "/child-voice?code=${familyCode.trim().uppercase()}"
+        val json = gson.toJson(req)
+        var anyOk = false
+        for (hostIp in hosts) {
+            if (postJson(hostIp, path, json)) anyOk = true
+        }
+        return anyOk
     }
 
     private fun fetchSnapshot(hostIp: String, familyCode: String): LanSyncSnapshot? {
@@ -339,7 +510,9 @@ class LanSyncEngine(
         snapshotProvider: () -> LanSyncSnapshot,
         onDeviceHeartbeat: (ManagedDevice) -> Unit,
         onTimeIncrement: (LanTimeIncrementRequest) -> Unit,
-        onActivityLog: (ActivityLog) -> Unit
+        onActivityLog: (ActivityLog) -> Unit,
+        onPeerAdminSnapshot: (LanSyncSnapshot) -> Unit = {},
+        onChildVoiceReply: (LanChildVoiceReplyRequest) -> Unit = {}
     ) {
         socket.use { s ->
             try {
@@ -407,6 +580,20 @@ class LanSyncEngine(
                         }
                         writeHttpResponse(s, 200, """{"ok":true}""")
                     }
+                    method == "POST" && route == "/admin-sync" -> {
+                        val peerSnap = gson.fromJson(body, LanSyncSnapshot::class.java)
+                        if (peerSnap != null) {
+                            onPeerAdminSnapshot(peerSnap)
+                        }
+                        writeHttpResponse(s, 200, """{"ok":true}""")
+                    }
+                    method == "POST" && route == "/child-voice" -> {
+                        val req = gson.fromJson(body, LanChildVoiceReplyRequest::class.java)
+                        if (req != null && req.childId.isNotBlank()) {
+                            onChildVoiceReply(req)
+                        }
+                        writeHttpResponse(s, 200, """{"ok":true}""")
+                    }
                     else -> writeHttpResponse(s, 404, """{"error":"not_found"}""")
                 }
             } catch (_: Exception) {
@@ -459,6 +646,7 @@ class LanSyncEngine(
         serverJob?.cancel()
         beaconJob?.cancel()
         clientPollJob?.cancel()
+        adminPeerSyncJob?.cancel()
         try {
             serverSocket?.close()
         } catch (_: Exception) {

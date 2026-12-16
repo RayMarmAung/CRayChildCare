@@ -58,10 +58,13 @@
   - Configurable bedtime window (e.g., `21:00 → 07:00`) that locks automatically at bedtime and **automatically unlocks** at wake-up time (`07:00`) or daily reset.
 - **Gentle Countdown Warnings**: Configurable 15-min, 5-min, and 1-min floating warning banners before lockdown.
 
-### 4. Real-Time Voice Call (Walkie-Talkie) & Spoken Announcements
+### 4. Two-Way Real-Time Voice Call (Walkie-Talkie) & Spoken Announcements
 - **Instant Voice Call to Child's Tablet** (`CRayAdmin` → **Call** button):
   - Hold to record Mom or Dad's **real voice** (compressed 8 kHz PCM + GZIP) or tap quick presets (*"It's dinner time, come on baby!"*, *"Come to your study room and do your homework!"*).
   - Plays immediately on the child's tablet over YouTube or games with a cheerful floating banner.
+- **Child Talk-Back Reply**:
+  - While the call banner is showing, the child can tap **`🎤 Talk Back`** right on the banner to record a voice reply (up to 10s) and send it straight back to **both Mom's and Dad's `CRayAdmin`** phones.
+  - Her voice reply **plays automatically** on `CRayAdmin` with **🔊 Replay** and **🎤 Reply** buttons.
 
 ### 5. Time's Up Rewards: Math Quiz & PDF Class Review Sheets
 When a child's daily time runs out, they can earn **one bonus extension per day (`5–30 min`)**:
@@ -78,17 +81,20 @@ When a child's daily time runs out, they can earn **one bonus extension per day 
   - **Per-App Daily Limits** (`15m–60m` per day for apps like YouTube or games).
   - **Free / Study Excluded Apps** — apps like **Microsoft Teams**, **WPS Office**, **Zoom**, or **Google Classroom** pause the screen-time & break counters so homework/online classes never consume play time (unless a game or YouTube is open in split-screen).
   - **Normal** — counts toward the shared daily pool.
-- **Live Running Apps Display (Split-Screen & Floating PiP Aware)**:
+- **Live Running Apps & Real-Time 5-Second Usage Reporting**:
   - `CRayAdmin → Devices` shows **all currently running apps** on each tablet in real time (e.g., `YouTube + Roblox` in split-screen or Picture-in-Picture).
-- **Immediate Parent Controls**: Top-bar **LOCK ALL NOW / UNLOCK ALL**, per-child/per-device Lock/Unlock, **Extend Time (`1–30 min`)**, Remove Device, Weekly 7-Day Charts & Top Apps Today, and Camera-Covered Tamper Alerts.
+  - Usage time counts exact wall-clock seconds, reports every **5 seconds**, displays live seconds (`12m 35s`), and buffers unsent seconds offline if a parent phone sleeps so zero usage time is ever lost.
+- **Immediate Parent Controls**: Top-bar **🔄 Refresh**, **LOCK ALL NOW / UNLOCK ALL**, per-child/per-device Lock/Unlock, **Extend Time (`1–30 min`)**, Remove Device, Weekly 7-Day Charts & Top Apps Today, and Camera-Covered Tamper Alerts.
 
 ### 7. Full Unicode & Myanmar Unicode Support
 - Bundles open-source **Noto Sans Myanmar (Regular & Bold)** across both `CRayAdmin` (Jetpack Compose typography) and `CRayChild` (overlay `TextView`s with generous line spacing) so **Myanmar Unicode** and other scripts render cleanly even on Honor/Xiaomi devices with custom or Zawgyi system themes.
 - Full UTF-8 byte-length handling across Wi-Fi LAN Sync, Cloud Sync, and Review Sheet answer matching.
 
-### 8. Flexible Sync: Wi-Fi Only Mode & Cloud Sync
-- **Zero-Config Home Wi-Fi Only Mode** *(Works completely offline / no external servers)*:
-  - `CRayAdmin` runs an embedded LAN HTTP/JSON server (`port 48291`) + UDP auto-discovery (`port 48292`) on your home Wi-Fi.
+### 8. Flexible Sync: Multi-Admin Home Wi-Fi Mode & Cloud Sync
+- **Zero-Config Multi-Admin Home Wi-Fi Only Mode** *(Works completely offline / no external servers)*:
+  - **Both Mom's and Dad's phones (or 3+ Admin devices)** can control all children's tablets simultaneously using the same Family Code.
+  - Child tablets auto-discover **every active `CRayAdmin`** on Wi-Fi and report heartbeats, live running apps, usage seconds, and voice replies to all of them at once.
+  - `CRayAdmin` phones automatically discover each other (`CRayAdmin` ↔ `CRayAdmin`) and sync rules, locks, voice replies, and usage totals peer-to-peer (plus a top-bar **🔄 Refresh** button).
 - **Cloud Sync (Wi-Fi + 4G/5G Mobile Data)**:
   - Supports **Firebase Realtime Database URL**, **Cloudflare Worker KV** (template included in `cloudflare-worker/`), or **Firebase Cloud Firestore** (`google-services.json`).
 

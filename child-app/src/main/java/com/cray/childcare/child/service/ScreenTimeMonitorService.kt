@@ -101,6 +101,8 @@ class ScreenTimeMonitorService : LifecycleService() {
     private var lastLockReason: LockReason = LockReason.REMOTE_LOCK
     private var continuousUseSeconds: Long = 0L
     private var lastScreenOffMs: Long = 0L
+    private var lastUsageTickMs: Long = 0L
+    private var lastFaceCameraCheckMs: Long = 0L
     private var breakEndsAtMs: Long = 0L
     private var lastPlayedVoiceId: String = ""
     private val serviceStartTimeMs: Long = System.currentTimeMillis()
@@ -112,9 +114,11 @@ class ScreenTimeMonitorService : LifecycleService() {
                 Intent.ACTION_SCREEN_OFF -> {
                     isScreenInteractive = false
                     lastScreenOffMs = System.currentTimeMillis()
+                    lastUsageTickMs = 0L
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                     isScreenInteractive = true
+                    lastUsageTickMs = System.currentTimeMillis()
                     // If tablet rested longer than the break duration, reset continuous timer naturally!
                     if (lastScreenOffMs > 0L) {
                         val active = repository.children.value.find { it.id == currentActiveChildId }
@@ -318,10 +322,21 @@ class ScreenTimeMonitorService : LifecycleService() {
                     voice.timestamp >= serviceStartTimeMs - 30_000L
                 ) {
                     lastPlayedVoiceId = voice.id
+                    val replyChildId = active.id
+                    val replyChildName = active.name
                     withContext(Dispatchers.Main) {
                         overlayManager.showVoiceCallBanner(
                             senderName = voice.senderName.ifBlank { "Mom / Dad" },
-                            caption = voice.textMessage.ifBlank { "🔊 Playing voice message..." }
+                            caption = voice.textMessage.ifBlank { "🔊 Playing voice message..." },
+                            onSendVoiceReply = { audioBase64 ->
+                                lifecycleScope.launch {
+                                    repository.sendChildVoiceReply(
+                                        childId = replyChildId,
+                                        childName = replyChildName,
+                                        audioPcmGzipBase64 = audioBase64
+                                    )
+                                }
+                            }
                         )
                     }
                     if (voice.audioPcmGzipBase64.isNotBlank()) {
@@ -358,20 +373,31 @@ class ScreenTimeMonitorService : LifecycleService() {
     private fun startMonitoringLoop() {
         lifecycleScope.launch {
             while (isActive) {
-                val intervalSec = repository.settings.value.checkIntervalSeconds.coerceIn(5, 120)
+                val now = System.currentTimeMillis()
+                val faceIntervalMs = repository.settings.value.checkIntervalSeconds.coerceIn(5, 120) * 1000L
+                val tickSec = if (lastUsageTickMs > 0L) {
+                    ((now - lastUsageTickMs) / 1000L).coerceIn(1L, 30L).toInt()
+                } else {
+                    5
+                }
                 try {
                     if (overlayManager.isShowing) {
+                        lastUsageTickMs = 0L
                         // Re-check clock every tick so bedtime (e.g., 21:00 -> 07:00) and
                         // midnight daily-limit resets automatically unlock without manual action!
                         checkAutoUnlockIfLockExpired()
                     } else if (isScreenInteractive) {
-                        runSingleFaceCheck(intervalSec)
+                        lastUsageTickMs = now
+                        runSingleFaceCheck(tickSec, faceIntervalMs)
+                    } else {
+                        lastUsageTickMs = 0L
                     }
                     sendDeviceHeartbeat()
                 } catch (e: Exception) {
                     Log.e(TAG, "Monitoring tick error", e)
                 }
-                delay(intervalSec * 1000L)
+                // 5-second real-time tick for live usage updates & instant running-apps reporting!
+                delay(5000L)
             }
         }
     }
@@ -430,7 +456,7 @@ class ScreenTimeMonitorService : LifecycleService() {
         }
     }
 
-    private suspend fun runSingleFaceCheck(intervalSec: Int) {
+    private suspend fun runSingleFaceCheck(intervalSec: Int, faceIntervalMs: Long = 15_000L) {
         val deviceId = repository.getOrCreateDeviceId()
         val myDevice = repository.devices.value.find { it.deviceId == deviceId }
         val requireFaceRecog = myDevice?.faceRecognitionRequired ?: repository.getLocalFaceRecognitionRequired()
@@ -487,6 +513,22 @@ class ScreenTimeMonitorService : LifecycleService() {
             return
         }
 
+        // Between camera checks, keep counting real-time seconds for the currently recognized child!
+        if (now - lastFaceCameraCheckMs < faceIntervalMs) {
+            val activeChild = repository.children.value.find { it.id == currentActiveChildId }
+            if (activeChild != null) {
+                handleActiveChildTick(
+                    matchedChild = activeChild,
+                    intervalSec = intervalSec,
+                    now = now,
+                    confidence = _status.value.lastConfidence,
+                    note = "Active: ${activeChild.name}"
+                )
+            }
+            return
+        }
+        lastFaceCameraCheckMs = now
+
         val frame = captureSingleFrontCameraFrame() ?: return
         val threshold = repository.settings.value.faceMatchThreshold
         val match = withContext(Dispatchers.Default) {
@@ -540,6 +582,7 @@ class ScreenTimeMonitorService : LifecycleService() {
                 note = "Detected ${matchedChild.name} (${(match.confidence * 100).toInt()}%)"
             )
         } else {
+            currentActiveChildId = null
             _status.value = _status.value.copy(
                 lastCheckTimestamp = now,
                 statusNote = if (match.faceDetected) "Adult / unrecognized face" else "No face in view"
@@ -1051,10 +1094,18 @@ class ScreenTimeMonitorService : LifecycleService() {
 
     private fun startForegroundCompat(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            val hasMic = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasMic) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
             startForeground(
                 NOTIFICATION_ID,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                fgsType
             )
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(

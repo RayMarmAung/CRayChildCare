@@ -37,6 +37,7 @@ import com.cray.childcare.shared.model.ReviewSheet
 import com.cray.childcare.shared.ui.AnswerMatcher
 import com.cray.childcare.shared.ui.MockingSoundPlayer
 import com.cray.childcare.shared.ui.UnicodeFonts
+import com.cray.childcare.shared.ui.VoiceRecorderHelper
 import com.cray.childcare.shared.ui.PdfSheetHelper
 import kotlin.math.PI
 import kotlin.math.sin
@@ -53,6 +54,8 @@ class LockdownOverlayManager(private val context: Context) {
     private var audioFocusRequest: AudioFocusRequest? = null
     private var overlayView: View? = null
     private var warningBannerView: View? = null
+    private var bannerAutoDismissRunnable: Runnable? = null
+    private var activeVoiceRecorder: VoiceRecorderHelper? = null
     private var faceView: AnimatedMockingFaceView? = null
     private var wallpaperView: AnimatedWallpaperView? = null
     private var messageTextView: TextView? = null
@@ -115,9 +118,14 @@ class LockdownOverlayManager(private val context: Context) {
 
     /**
      * Shows a cheerful floating "Mom / Dad is Calling!" banner at the top of the tablet
-     * over YouTube or games while playing Mom/Dad's real voice or spoken message.
+     * over YouTube or games while playing Mom/Dad's real voice or spoken message,
+     * with a big kid-friendly "🎤 Talk Back" button so she can reply right away!
      */
-    fun showVoiceCallBanner(senderName: String, caption: String) {
+    fun showVoiceCallBanner(
+        senderName: String,
+        caption: String,
+        onSendVoiceReply: ((String) -> Unit)? = null
+    ) {
         if (!Settings.canDrawOverlays(context)) return
         dismissWarningBanner()
 
@@ -130,7 +138,7 @@ class LockdownOverlayManager(private val context: Context) {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             background = bg
-            setPadding(dp(20), dp(12), dp(20), dp(12))
+            setPadding(dp(20), dp(14), dp(20), dp(14))
         }
 
         val title = TextView(context).apply {
@@ -149,9 +157,106 @@ class LockdownOverlayManager(private val context: Context) {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
+                setPadding(0, dp(4), 0, dp(8))
             }
             banner.addView(body)
         }
+
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+
+        if (onSendVoiceReply != null) {
+            var isRecordingReply = false
+            var autoStopRunnable: Runnable? = null
+
+            val talkBtnBg = GradientDrawable().apply {
+                setColor(Color.parseColor("#4CAF50"))
+                cornerRadius = dp(20).toFloat()
+            }
+            val talkBtn = Button(context).apply {
+                text = "🎤 Talk Back"
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.DEFAULT_BOLD
+                background = talkBtnBg
+                setPadding(dp(18), dp(6), dp(18), dp(6))
+            }
+
+            fun finishAndSendReply() {
+                autoStopRunnable?.let { mainHandler.removeCallbacks(it) }
+                autoStopRunnable = null
+                if (!isRecordingReply) return
+                isRecordingReply = false
+                val b64 = activeVoiceRecorder?.stopAndEncodeBase64().orEmpty()
+                activeVoiceRecorder = null
+                if (b64.isNotBlank()) {
+                    talkBtnBg.setColor(Color.parseColor("#00897B"))
+                    talkBtn.text = "✅ Sent to $senderName!"
+                    talkBtn.isEnabled = false
+                    onSendVoiceReply(b64)
+                    val doneRun = Runnable { dismissWarningBanner() }
+                    bannerAutoDismissRunnable = doneRun
+                    mainHandler.postDelayed(doneRun, 2200L)
+                } else {
+                    talkBtnBg.setColor(Color.parseColor("#4CAF50"))
+                    talkBtn.text = "🎤 Try Again (Hold longer)"
+                }
+            }
+
+            talkBtn.setOnClickListener {
+                if (!isRecordingReply) {
+                    val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                        context,
+                        android.Manifest.permission.RECORD_AUDIO
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    if (!hasMic) {
+                        talkBtn.text = "⚠️ Enable Mic in Setup"
+                        return@setOnClickListener
+                    }
+                    bannerAutoDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val rec = VoiceRecorderHelper()
+                    if (rec.startRecording()) {
+                        activeVoiceRecorder = rec
+                        isRecordingReply = true
+                        talkBtnBg.setColor(Color.parseColor("#D50000"))
+                        talkBtn.text = "🔴 Recording... Tap to Send!"
+                        val stopRun = Runnable { finishAndSendReply() }
+                        autoStopRunnable = stopRun
+                        mainHandler.postDelayed(stopRun, 10_000L)
+                    } else {
+                        talkBtn.text = "⚠️ Mic busy — try again"
+                    }
+                } else {
+                    finishAndSendReply()
+                }
+            }
+            btnRow.addView(talkBtn)
+        }
+
+        val closeBtnBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#44000000"))
+            cornerRadius = dp(20).toFloat()
+        }
+        val closeBtn = Button(context).apply {
+            text = "✕"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = closeBtnBg
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(10)
+            }
+            setOnClickListener { dismissWarningBanner() }
+        }
+        btnRow.addView(closeBtn)
+        banner.addView(btnRow)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -169,12 +274,18 @@ class LockdownOverlayManager(private val context: Context) {
             applyUnicodeFont(banner)
             windowManager.addView(banner, params)
             warningBannerView = banner
-            mainHandler.postDelayed({ dismissWarningBanner() }, 9000L)
+            val dismissRun = Runnable { dismissWarningBanner() }
+            bannerAutoDismissRunnable = dismissRun
+            mainHandler.postDelayed(dismissRun, 20_000L)
         } catch (_: Exception) {
         }
     }
 
     fun dismissWarningBanner() {
+        bannerAutoDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+        bannerAutoDismissRunnable = null
+        activeVoiceRecorder?.cancel()
+        activeVoiceRecorder = null
         warningBannerView?.let { v ->
             try {
                 windowManager.removeView(v)

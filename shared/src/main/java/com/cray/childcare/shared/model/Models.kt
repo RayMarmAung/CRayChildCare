@@ -99,6 +99,7 @@ data class ChildProfile(
     val rewardMode: RewardMode = RewardMode.BOTH,
     val reviewSheet: ReviewSheet? = null,
     val latestVoiceAnnouncement: VoiceAnnouncement? = null,
+    val latestChildVoiceReply: VoiceAnnouncement? = null,
     val faceEmbeddings: List<List<Float>> = emptyList(),
     val blockedPackages: List<String> = emptyList(),
     val allowedPackages: List<String> = emptyList(),
@@ -176,11 +177,15 @@ data class ChildProfile(
     fun shouldLockNow(): Boolean = currentLockReason() != LockReason.NONE
 
     fun formattedUsedTime(): String {
-        val secs = effectiveUsedSecondsToday()
-        val mins = secs / 60
-        val hrs = mins / 60
-        val remMins = mins % 60
-        return if (hrs > 0) "${hrs}h ${remMins}m" else "${mins}m"
+        val totalSecs = effectiveUsedSecondsToday()
+        val hrs = totalSecs / 3600
+        val mins = (totalSecs % 3600) / 60
+        val secs = totalSecs % 60
+        return when {
+            hrs > 0 -> String.format("%dh %02dm %02ds", hrs, mins, secs)
+            mins > 0 -> String.format("%dm %02ds", mins, secs)
+            else -> "${secs}s"
+        }
     }
 
     fun formattedAllowedTime(): String {

@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
 import java.util.UUID
 
 /**
@@ -53,12 +54,19 @@ class FamilyRepository(
         private const val KEY_LOCAL_DEVICES = "local_devices_json"
         private const val KEY_LOCAL_LOGS = "local_logs_json"
         private const val KEY_LOCAL_SETTINGS = "local_settings_json"
+        private const val KEY_ADMIN_UPDATED_AT = "local_admin_updated_at"
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val gson = Gson()
     private val lanSync = LanSyncEngine(context, isAdminHost)
     private val cloudRestSync = CloudRestSyncEngine()
+
+    @Volatile
+    private var localAdminUpdatedAt: Long = prefs.getLong(KEY_ADMIN_UPDATED_AT, 0L)
+
+    /** Offline-resilient buffer of unsent usage seconds per child (childId -> (pendingSec, lastFgPkg)). */
+    private val pendingLanTimeDeltas = ConcurrentHashMap<String, Pair<Long, String>>()
 
     private val _lanConnected = MutableStateFlow(false)
     val lanConnected: StateFlow<Boolean> = _lanConnected.asStateFlow()
@@ -159,7 +167,177 @@ class FamilyRepository(
 
     fun getLocalWifiIp(): String = lanSync.getLocalWifiIpAddress()
 
-    fun getDiscoveredAdminIp(): String = lanSync.discoveredAdminHost ?: getSavedAdminHostIp()
+    fun getDiscoveredAdminIp(): String = lanSync.getDiscoveredAdminHostsSummary(getSavedAdminHostIp())
+
+    /** Manual one-tap refresh from CRayAdmin top bar: triggers LAN beacon + peer sync + Cloud pull! */
+    suspend fun refreshNow() {
+        val code = getSavedFamilyCode()
+        if (code.isBlank()) return
+        if (isAdminHost) {
+            lanSync.triggerImmediateAdminRefresh(code) { peerSnap ->
+                mergePeerAdminSnapshot(peerSnap)
+            }
+        }
+        val cloudUrl = activeCloudUrl()
+        if (cloudUrl.isNotBlank()) {
+            withContext(Dispatchers.IO) {
+                val res = cloudRestSync.fetchFamilyState(
+                    baseUrl = cloudUrl,
+                    familyCode = code
+                ) { s, c, d, l ->
+                    if (s != null) {
+                        _settings.value = s.copy(familyCode = code)
+                        prefs.edit().putString(KEY_LOCAL_SETTINGS, gson.toJson(_settings.value)).apply()
+                    }
+                    if (c.isNotEmpty() || isAdminHost) {
+                        _children.value = c
+                        saveLocalChildren()
+                    }
+                    if (d.isNotEmpty() || isAdminHost) {
+                        _devices.value = d
+                        saveLocalDevices()
+                    }
+                    if (l.isNotEmpty()) {
+                        _logs.value = l
+                        saveLocalLogs()
+                    }
+                }
+                _cloudRestConnected.value = res.ok
+                if (res.ok) {
+                    _syncStatusMessage.value = "Refreshed via Cloud Sync"
+                } else if (res.error != null) {
+                    _syncStatusMessage.value = res.error
+                }
+            }
+        } else if (isAdminHost) {
+            _syncStatusMessage.value = "Wi-Fi Only Mode • Host IP: ${getLocalWifiIp().ifBlank { "Connect to Wi-Fi" }}"
+        }
+    }
+
+    private fun buildCurrentLanSnapshot(): LanSyncSnapshot {
+        return LanSyncSnapshot(
+            settings = _settings.value.copy(familyCode = getSavedFamilyCode()),
+            children = _children.value,
+            devices = _devices.value,
+            logs = _logs.value,
+            adminUpdatedAt = localAdminUpdatedAt
+        )
+    }
+
+    private fun markAdminStateChangedAndBroadcast() {
+        if (!isAdminHost) return
+        val now = System.currentTimeMillis().coerceAtLeast(localAdminUpdatedAt + 1L)
+        localAdminUpdatedAt = now
+        prefs.edit().putLong(KEY_ADMIN_UPDATED_AT, now).apply()
+        val code = getSavedFamilyCode()
+        if (code.isNotBlank()) {
+            lanSync.pushSnapshotToPeerAdmins(code, buildCurrentLanSnapshot())
+        }
+    }
+
+    private fun mergeMaxLongMaps(a: Map<String, Long>, b: Map<String, Long>): Map<String, Long> {
+        val out = a.toMutableMap()
+        for ((k, v) in b) {
+            out[k] = maxOf(out[k] ?: 0L, v)
+        }
+        return out
+    }
+
+    /**
+     * Merges a snapshot received from a peer CRayAdmin phone (e.g. Mom's phone <-> Dad's phone)
+     * so both parents always see the latest rules, locks, children, devices, and activity logs!
+     */
+    private fun mergePeerAdminSnapshot(peer: LanSyncSnapshot) {
+        if (!isAdminHost) return
+        // 1. If peer admin has newer parent edits, adopt settings & children (preserving max screen-time used today)
+        if (peer.adminUpdatedAt > localAdminUpdatedAt) {
+            localAdminUpdatedAt = peer.adminUpdatedAt
+            prefs.edit().putLong(KEY_ADMIN_UPDATED_AT, peer.adminUpdatedAt).apply()
+
+            _settings.value = peer.settings.copy(familyCode = getSavedFamilyCode())
+            prefs.edit().putString(KEY_LOCAL_SETTINGS, gson.toJson(_settings.value)).apply()
+
+            val localById = _children.value.associateBy { it.id }
+            val mergedChildren = peer.children.map { pc ->
+                val lc = localById[pc.id]
+                if (lc != null && lc.lastUpdatedDate == pc.lastUpdatedDate) {
+                    pc.copy(
+                        usedSecondsToday = maxOf(pc.usedSecondsToday, lc.usedSecondsToday),
+                        topAppsSecondsToday = mergeMaxLongMaps(pc.topAppsSecondsToday, lc.topAppsSecondsToday),
+                        perAppUsedSecondsToday = mergeMaxLongMaps(pc.perAppUsedSecondsToday, lc.perAppUsedSecondsToday)
+                    )
+                } else {
+                    pc
+                }
+            }.sortedBy { it.name.lowercase() }
+            _children.value = mergedChildren
+            saveLocalChildren()
+        } else if (peer.children.isNotEmpty()) {
+            // Even when parent rules didn't change, always merge higher live usage seconds & newer child voice replies from peer Admin!
+            val peerById = peer.children.associateBy { it.id }
+            var changed = false
+            val updated = _children.value.map { lc ->
+                val pc = peerById[lc.id]
+                var next = lc
+                if (pc != null && pc.lastUpdatedDate == lc.lastUpdatedDate && pc.usedSecondsToday > lc.usedSecondsToday) {
+                    changed = true
+                    next = next.copy(
+                        usedSecondsToday = pc.usedSecondsToday,
+                        topAppsSecondsToday = mergeMaxLongMaps(next.topAppsSecondsToday, pc.topAppsSecondsToday),
+                        perAppUsedSecondsToday = mergeMaxLongMaps(next.perAppUsedSecondsToday, pc.perAppUsedSecondsToday),
+                        dailyHistoryMinutes = next.dailyHistoryMinutes + (pc.lastUpdatedDate to (pc.usedSecondsToday / 60L).toInt())
+                    )
+                }
+                val peerReply = pc?.latestChildVoiceReply
+                if (peerReply != null && peerReply.timestamp > (next.latestChildVoiceReply?.timestamp ?: 0L)) {
+                    changed = true
+                    next = next.copy(latestChildVoiceReply = peerReply)
+                }
+                next
+            }
+            if (changed) {
+                _children.value = updated
+                saveLocalChildren()
+            }
+        }
+
+        // 2. Always merge devices (newest heartbeat wins, while newer admin flags win if peer is newer)
+        if (peer.devices.isNotEmpty()) {
+            val existingById = _devices.value.associateBy { it.deviceId }.toMutableMap()
+            for (pd in peer.devices) {
+                val cur = existingById[pd.deviceId]
+                existingById[pd.deviceId] = when {
+                    cur == null -> pd
+                    peer.adminUpdatedAt >= localAdminUpdatedAt -> pd.copy(
+                        lastSeenTimestamp = maxOf(pd.lastSeenTimestamp, cur.lastSeenTimestamp),
+                        activeRunningApps = if (cur.lastSeenTimestamp > pd.lastSeenTimestamp) cur.activeRunningApps else pd.activeRunningApps,
+                        currentForegroundApp = if (cur.lastSeenTimestamp > pd.lastSeenTimestamp) cur.currentForegroundApp else pd.currentForegroundApp
+                    )
+                    pd.lastSeenTimestamp > cur.lastSeenTimestamp -> cur.copy(
+                        lastSeenTimestamp = pd.lastSeenTimestamp,
+                        activeChildId = pd.activeChildId,
+                        activeChildName = pd.activeChildName,
+                        isLocked = pd.isLocked,
+                        currentForegroundApp = pd.currentForegroundApp,
+                        activeRunningApps = pd.activeRunningApps,
+                        installedApps = pd.installedApps.ifEmpty { cur.installedApps }
+                    )
+                    else -> cur
+                }
+            }
+            _devices.value = existingById.values.sortedByDescending { it.lastSeenTimestamp }
+            saveLocalDevices()
+        }
+
+        // 3. Always merge activity logs by ID
+        if (peer.logs.isNotEmpty()) {
+            _logs.value = (peer.logs + _logs.value)
+                .distinctBy { it.id }
+                .sortedByDescending { it.timestamp }
+                .take(80)
+            saveLocalLogs()
+        }
+    }
 
     fun generateFamilyCode(): String {
         val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -209,14 +387,7 @@ class FamilyRepository(
             if (isAdminHost) {
                 lanSync.startAdminHost(
                     familyCodeProvider = { getSavedFamilyCode() },
-                    snapshotProvider = {
-                        LanSyncSnapshot(
-                            settings = _settings.value.copy(familyCode = getSavedFamilyCode()),
-                            children = _children.value,
-                            devices = _devices.value,
-                            logs = _logs.value
-                        )
-                    },
+                    snapshotProvider = { buildCurrentLanSnapshot() },
                     onDeviceHeartbeat = { incoming ->
                         mergeIncomingDeviceOnAdmin(incoming)
                     },
@@ -226,6 +397,12 @@ class FamilyRepository(
                     onActivityLog = { log ->
                         _logs.value = (listOf(log) + _logs.value).distinctBy { it.id }.take(80)
                         saveLocalLogs()
+                    },
+                    onPeerAdminSnapshot = { peerSnap ->
+                        mergePeerAdminSnapshot(peerSnap)
+                    },
+                    onChildVoiceReply = { req ->
+                        applyIncomingChildVoiceReplyOnAdmin(req.childId, req.reply)
                     }
                 )
                 _lanConnected.value = true
@@ -242,13 +419,26 @@ class FamilyRepository(
                             _syncStatusMessage.value = "Wi-Fi Only Mode • Connected to CRayAdmin (${getDiscoveredAdminIp()})"
                         }
                         _settings.value = snap.settings
-                        _children.value = snap.children.sortedBy { it.name.lowercase() }
+                        // Preserve any unsent pending usage seconds while applying fresh Admin rules
+                        val todayStr = LocalDate.now().toString()
+                        val mergedForChild = snap.children.map { sc ->
+                            val pending = pendingLanTimeDeltas[sc.id]?.first ?: 0L
+                            if (pending > 0L && sc.lastUpdatedDate == todayStr) {
+                                sc.copy(usedSecondsToday = sc.usedSecondsToday + pending)
+                            } else {
+                                sc
+                            }
+                        }.sortedBy { it.name.lowercase() }
+                        _children.value = mergedForChild
                         _devices.value = snap.devices.sortedByDescending { it.lastSeenTimestamp }
                         _logs.value = snap.logs
                         prefs.edit().putString(KEY_LOCAL_SETTINGS, gson.toJson(snap.settings)).apply()
                         saveLocalChildren()
                         saveLocalDevices()
                         saveLocalLogs()
+
+                        // Flush any buffered offline usage seconds now that Admin is reachable!
+                        flushPendingLanTimeDeltas(getSavedFamilyCode())
                     }
                 )
             }
@@ -473,6 +663,7 @@ class FamilyRepository(
         val db = firestore
         if (db == null) {
             prefs.edit().putString(KEY_LOCAL_SETTINGS, gson.toJson(_settings.value)).apply()
+            markAdminStateChangedAndBroadcast()
             val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 withContext(Dispatchers.IO) {
@@ -502,6 +693,7 @@ class FamilyRepository(
             val updated = _children.value.filterNot { it.id == child.id } + child
             _children.value = updated.sortedBy { it.name.lowercase() }
             saveLocalChildren()
+            markAdminStateChangedAndBroadcast()
             val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 withContext(Dispatchers.IO) {
@@ -584,6 +776,7 @@ class FamilyRepository(
         if (db == null) {
             _children.value = _children.value.filterNot { it.id == childId }
             saveLocalChildren()
+            markAdminStateChangedAndBroadcast()
             val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 withContext(Dispatchers.IO) {
@@ -638,12 +831,20 @@ class FamilyRepository(
                 }
             }
             if (!isAdminHost) {
+                val prev = pendingLanTimeDeltas[childId]
+                val totalToSend = (prev?.first ?: 0L) + deltaSeconds
+                val pkgToSend = foregroundPackage.ifBlank { prev?.second.orEmpty() }
+                pendingLanTimeDeltas[childId] = totalToSend to pkgToSend
                 withContext(Dispatchers.IO) {
-                    lanSync.pushTimeIncrement(
+                    val ok = lanSync.pushTimeIncrement(
                         code,
                         getSavedAdminHostIp(),
-                        LanTimeIncrementRequest(childId, deltaSeconds, foregroundPackage)
+                        LanTimeIncrementRequest(childId, totalToSend, pkgToSend)
                     )
+                    if (ok) {
+                        _lanConnected.value = true
+                        pendingLanTimeDeltas.remove(childId)
+                    }
                 }
             }
             return
@@ -799,7 +1000,9 @@ class FamilyRepository(
                     if (!res.ok && res.error != null) _syncStatusMessage.value = res.error
                 }
             }
-            if (!isAdminHost) {
+            if (isAdminHost) {
+                markAdminStateChangedAndBroadcast()
+            } else {
                 withContext(Dispatchers.IO) {
                     val ok = lanSync.pushDeviceHeartbeat(code, getSavedAdminHostIp(), toSave)
                     if (ok) _lanConnected.value = true
@@ -863,6 +1066,7 @@ class FamilyRepository(
         if (db == null) {
             _devices.value = _devices.value.filterNot { it.deviceId == deviceId }
             saveLocalDevices()
+            markAdminStateChangedAndBroadcast()
             val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 withContext(Dispatchers.IO) {
@@ -929,6 +1133,74 @@ class FamilyRepository(
         val updated = _devices.value.filterNot { it.deviceId == merged.deviceId } + merged
         _devices.value = updated.sortedByDescending { it.lastSeenTimestamp }
         saveLocalDevices()
+    }
+
+    private fun applyIncomingChildVoiceReplyOnAdmin(childId: String, reply: VoiceAnnouncement) {
+        val current = _children.value.find { it.id == childId } ?: _children.value.firstOrNull() ?: return
+        val updated = current.copy(latestChildVoiceReply = reply)
+        _children.value = (_children.value.filterNot { it.id == updated.id } + updated)
+            .sortedBy { it.name.lowercase() }
+        saveLocalChildren()
+    }
+
+    /** Sends the child's voice talk-back reply from her tablet straight to Mom & Dad's CRayAdmin phones! */
+    suspend fun sendChildVoiceReply(
+        childId: String,
+        childName: String,
+        audioPcmGzipBase64: String,
+        sampleRate: Int = 8000
+    ): Boolean {
+        val code = getSavedFamilyCode()
+        if (code.isBlank() || audioPcmGzipBase64.isBlank()) return false
+        val reply = VoiceAnnouncement(
+            senderName = childName.ifBlank { getSavedDeviceName() },
+            textMessage = "🎤 Voice reply from ${childName.ifBlank { getSavedDeviceName() }}",
+            audioPcmGzipBase64 = audioPcmGzipBase64,
+            sampleRate = sampleRate,
+            timestamp = System.currentTimeMillis()
+        )
+        var anyOk = false
+        val cloudUrl = activeCloudUrl()
+        if (cloudUrl.isNotBlank()) {
+            withContext(Dispatchers.IO) {
+                val res = cloudRestSync.patchChildVoiceReply(cloudUrl, code, childId, reply)
+                if (res.ok) anyOk = true
+            }
+        }
+        if (!isAdminHost) {
+            withContext(Dispatchers.IO) {
+                val ok = lanSync.pushChildVoiceReply(
+                    code,
+                    getSavedAdminHostIp(),
+                    LanChildVoiceReplyRequest(childId, reply)
+                )
+                if (ok) {
+                    _lanConnected.value = true
+                    anyOk = true
+                }
+            }
+        }
+        return anyOk
+    }
+
+    private fun flushPendingLanTimeDeltas(familyCode: String) {
+        if (isAdminHost || familyCode.isBlank() || pendingLanTimeDeltas.isEmpty()) return
+        val snapshotEntries = pendingLanTimeDeltas.entries.toList()
+        for ((childId, pair) in snapshotEntries) {
+            val (sec, pkg) = pair
+            if (sec <= 0L) {
+                pendingLanTimeDeltas.remove(childId)
+                continue
+            }
+            val ok = lanSync.pushTimeIncrement(
+                familyCode,
+                getSavedAdminHostIp(),
+                LanTimeIncrementRequest(childId, sec, pkg)
+            )
+            if (ok) {
+                pendingLanTimeDeltas.remove(childId)
+            }
+        }
     }
 
     private fun applyLocalTimeIncrement(childId: String, deltaSeconds: Long, foregroundPackage: String) {

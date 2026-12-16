@@ -107,6 +107,18 @@ class CloudRestSyncEngine {
         return request("PUT", "$base/families/$familyCode/children/${child.id}.json", gson.toJson(safeChild))
     }
 
+    fun patchChildVoiceReply(
+        baseUrl: String,
+        familyCode: String,
+        childId: String,
+        reply: com.cray.childcare.shared.model.VoiceAnnouncement
+    ): CloudHttpResult {
+        val base = normalizeBaseUrl(baseUrl)
+        if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        val patch = mapOf("latestChildVoiceReply" to reply)
+        return request("PATCH", "$base/families/$familyCode/children/$childId.json", gson.toJson(patch))
+    }
+
     fun deleteChild(baseUrl: String, familyCode: String, childId: String): CloudHttpResult {
         val base = normalizeBaseUrl(baseUrl)
         if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
@@ -195,6 +207,17 @@ class CloudRestSyncEngine {
         val base = normalizeBaseUrl(baseUrl)
         if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
         return request("PUT", "$base/families/$familyCode/logs/${log.id}.json", gson.toJson(log))
+    }
+
+    fun fetchFamilyState(
+        baseUrl: String,
+        familyCode: String,
+        onStateFetched: (FamilySettings?, List<ChildProfile>, List<ManagedDevice>, List<ActivityLog>) -> Unit
+    ): CloudHttpResult {
+        val base = normalizeBaseUrl(baseUrl)
+        val code = familyCode.trim().uppercase()
+        if (base.isBlank() || code.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        return fetchFamilyTree(base, code, onStateFetched)
     }
 
     private fun fetchFamilyTree(

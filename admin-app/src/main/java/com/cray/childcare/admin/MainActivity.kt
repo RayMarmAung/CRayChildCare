@@ -18,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.People
@@ -111,6 +113,7 @@ import com.cray.childcare.shared.ui.CRayTheme
 import com.cray.childcare.shared.ui.MockingFaceCanvas
 import com.cray.childcare.shared.ui.MockingSoundPlayer
 import com.cray.childcare.shared.ui.PdfSheetHelper
+import com.cray.childcare.shared.ui.VoiceAnnouncementPlayer
 import com.cray.childcare.shared.ui.VoiceRecorderHelper
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -159,6 +162,31 @@ private fun AdminAppRoot() {
     var messagingChild by remember { mutableStateOf<ChildProfile?>(null) }
     var extendingChild by remember { mutableStateOf<ChildProfile?>(null) }
     var callingChild by remember { mutableStateOf<ChildProfile?>(null) }
+    val adminOpenedAtMs = remember { System.currentTimeMillis() }
+    var lastPlayedChildReplyId by remember { mutableStateOf("") }
+    var incomingChildReply by remember { mutableStateOf<Pair<ChildProfile, VoiceAnnouncement>?>(null) }
+
+    // Automatically play child's real voice talk-back reply on Mom & Dad's phones!
+    LaunchedEffect(children) {
+        val newest = children
+            .mapNotNull { c -> c.latestChildVoiceReply?.let { c to it } }
+            .maxByOrNull { it.second.timestamp }
+        if (newest != null) {
+            val (child, reply) = newest
+            if (reply.id != lastPlayedChildReplyId &&
+                reply.timestamp >= adminOpenedAtMs - 15_000L &&
+                reply.audioPcmGzipBase64.isNotBlank()
+            ) {
+                lastPlayedChildReplyId = reply.id
+                incomingChildReply = child to reply
+                VoiceAnnouncementPlayer.playRealVoice(
+                    context = context,
+                    audioPcmGzipBase64 = reply.audioPcmGzipBase64,
+                    sampleRate = reply.sampleRate
+                )
+            }
+        }
+    }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -233,6 +261,22 @@ private fun AdminAppRoot() {
                                 style = MaterialTheme.typography.labelSmall
                             )
                         }
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = {
+                            scope.launch {
+                                repository.refreshNow()
+                                Toast.makeText(context, "Refreshing devices & usage...", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    ) {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "Refresh",
+                            tint = Color.White
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -335,6 +379,66 @@ private fun AdminAppRoot() {
                         Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("UNLOCK ALL", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            // Live incoming child talk-back voice reply banner!
+            incomingChildReply?.let { (replyChild, replyVoice) ->
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFE0F2F1)),
+                    elevation = CardDefaults.cardElevation(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "👧 ${replyChild.name} talked back!",
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF00695C),
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                "Tap Replay to listen again or Reply to talk back",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF004D40)
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    VoiceAnnouncementPlayer.playRealVoice(
+                                        context = context,
+                                        audioPcmGzipBase64 = replyVoice.audioPcmGzipBase64,
+                                        sampleRate = replyVoice.sampleRate
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("🔊 Replay", style = MaterialTheme.typography.labelSmall)
+                            }
+                            Button(
+                                onClick = { callingChild = replyChild },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B)),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("🎤 Reply", style = MaterialTheme.typography.labelSmall)
+                            }
+                            IconButton(
+                                onClick = { incomingChildReply = null },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Text("✕", fontWeight = FontWeight.Bold, color = Color(0xFF00695C))
+                            }
+                        }
                     }
                 }
             }

@@ -231,12 +231,19 @@ private fun ChildDaemonSetupRoot() {
         ActivityResultContracts.RequestPermission()
     ) { permissionRefreshTick++ }
 
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { permissionRefreshTick++ }
+
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { permissionRefreshTick++ }
 
     val hasCamera = remember(permissionRefreshTick) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+    }
+    val hasMic = remember(permissionRefreshTick) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
     val hasOverlay = remember(permissionRefreshTick) {
         Settings.canDrawOverlays(context)
@@ -476,6 +483,9 @@ private fun ChildDaemonSetupRoot() {
                         PermissionRow("Front Camera (Face Recognition)", hasCamera) {
                             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                         }
+                    }
+                    PermissionRow("Microphone (Talk Back to Mom/Dad)", hasMic) {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
                     PermissionRow("Display Over Other Apps (Mocking Lock)", hasOverlay) {
                         context.startActivity(
