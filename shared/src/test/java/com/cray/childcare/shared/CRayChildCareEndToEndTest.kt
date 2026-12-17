@@ -510,4 +510,84 @@ class CRayChildCareEndToEndTest {
             )
         )
     }
+
+    @Test
+    fun parentLockAutoUnlocksAfterNextMorningBedtimeEnds() {
+        val zone = java.time.ZoneId.of("UTC")
+        val child = ChildProfile(
+            name = "Emma",
+            bedtimeEnabled = true,
+            bedtimeStartHour = 21,
+            bedtimeEndHour = 7,
+            forceLocked = true
+        )
+
+        val lockedLastNight = LocalDate.of(2026, 12, 17).atTime(20, 30).atZone(zone).toInstant().toEpochMilli()
+        val duringBedtime = LocalDate.of(2026, 12, 18).atTime(6, 59).atZone(zone).toInstant().toEpochMilli()
+        val afterBedtimeEnds = LocalDate.of(2026, 12, 18).atTime(7, 5).atZone(zone).toInstant().toEpochMilli()
+        val lockedThisMorning = LocalDate.of(2026, 12, 18).atTime(8, 0).atZone(zone).toInstant().toEpochMilli()
+        val laterThisMorning = LocalDate.of(2026, 12, 18).atTime(8, 30).atZone(zone).toInstant().toEpochMilli()
+
+        // Locked at 8:30 PM -> stays locked during bedtime (6:59 AM), auto-unlocks after bedtime ends (7:05 AM)
+        assertFalse(child.didBedtimeEndAfter(lockedLastNight, duringBedtime, zone))
+        assertTrue(child.didBedtimeEndAfter(lockedLastNight, afterBedtimeEnds, zone))
+
+        // Locked at 8:00 AM (after today's bedtime ended) -> MUST stay locked at 8:30 AM!
+        assertFalse(child.didBedtimeEndAfter(lockedThisMorning, laterThisMorning, zone))
+
+        // ManagedDevice helper agrees
+        val devLockedLastNight = ManagedDevice(deviceId = "d1", remoteForceLock = true, remoteForceLockAtMs = lockedLastNight)
+        assertFalse(devLockedLastNight.effectiveRemoteForceLock(child, afterBedtimeEnds))
+        val devLockedThisMorning = ManagedDevice(deviceId = "d1", remoteForceLock = true, remoteForceLockAtMs = lockedThisMorning)
+        assertTrue(devLockedThisMorning.effectiveRemoteForceLock(child, laterThisMorning))
+    }
+
+    @Test
+    fun usageReportBuilderComputesPeriodsAdviceAndPieSlices() {
+        val today = LocalDate.of(2026, 12, 17)
+        val history = mapOf(
+            today.minusDays(1).toString() to 65,
+            today.minusDays(2).toString() to 62,
+            today.minusDays(3).toString() to 70,
+            today.minusDays(10).toString() to 45,
+            today.minusMonths(2).toString() to 50
+        )
+        val child = ChildProfile(
+            name = "Emma",
+            dailyLimitMinutes = 60,
+            usedSecondsToday = 3600L, // 60m
+            lastUpdatedDate = today.toString(),
+            dailyHistoryMinutes = history,
+            topAppsSecondsToday = mapOf(
+                "com.google.android.youtube" to 2400L,
+                "com.roblox.client" to 1200L
+            )
+        )
+
+        val weekly = com.cray.childcare.shared.ui.UsageReportPdfExporter.buildUsageReportData(
+            child = child,
+            period = com.cray.childcare.shared.ui.UsagePeriod.WEEKLY,
+            appNameResolver = { it.substringAfterLast('.') },
+            today = today
+        )
+        assertEquals(7, weekly.buckets.size)
+        assertEquals(com.cray.childcare.shared.ui.AdviceTone.REDUCE, weekly.advice.tone)
+        assertEquals(2, weekly.appSlices.size)
+
+        val monthly = com.cray.childcare.shared.ui.UsageReportPdfExporter.buildUsageReportData(
+            child = child,
+            period = com.cray.childcare.shared.ui.UsagePeriod.MONTHLY,
+            appNameResolver = { it },
+            today = today
+        )
+        assertEquals(4, monthly.buckets.size)
+
+        val yearly = com.cray.childcare.shared.ui.UsageReportPdfExporter.buildUsageReportData(
+            child = child,
+            period = com.cray.childcare.shared.ui.UsagePeriod.YEARLY,
+            appNameResolver = { it },
+            today = today
+        )
+        assertEquals(12, yearly.buckets.size)
+    }
 }

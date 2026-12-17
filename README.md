@@ -57,7 +57,10 @@
   - Automatically triggers a gentle break lock after **15–120 minutes** of continuous use for **5–30 minutes** (e.g., *"Break time! Drink a glass of water & exercise 5 min before continuing!"*).
   - Displays a live break countdown timer and **auto-unlocks** when the break ends.
 - **Weekend vs. School-Night Bedtime & Automatic Wake-Up Unlock**:
-  - Configurable school-night and weekend bedtime schedules (e.g., `21:00 → 07:00`) that lock automatically at bedtime and **automatically unlock** at wake-up time (`07:00`) or daily reset.
+  - Configurable school-night and weekend bedtime schedules (e.g., `21:00 → 07:00`) that lock automatically at bedtime and **automatically unlock** at wake-up time (`07:00`) — including clearing earlier parent locks placed the night before once tomorrow's bedtime finishes.
+- **One-Tap Routine Modes**:
+  - **📚 Study Mode (45m)**: Temporarily allows *only* `Free / Study` apps (blocks games/YouTube) during homework sessions.
+  - **🍽️ Family / Dinner Mode (30m)**: Friendly timed lock with live countdown that **auto-unlocks** when finished.
 - **Gentle Countdown Warnings**: Configurable 15-min, 5-min, and 1-min floating warning banners before lockdown.
 
 ### 4. Two-Way Real-Time Voice Call (Walkie-Talkie) & Instant Messages
@@ -86,12 +89,13 @@
   - **Per-App Daily Limits** (`15m–60m` per day for apps like YouTube or games).
   - **Free / Study Excluded Apps** — apps like **Microsoft Teams**, **WPS Office**, **Zoom**, or **Google Classroom** pause the screen-time & break counters so homework/online classes never consume play time (unless a game or YouTube is open in split-screen).
   - **Normal** — counts toward the shared daily pool.
-- **Smart User-App-Only Counting & Clean Activity Reports**:
-  - Automatically pauses screen-time counting when no user app is open (Home screen / Launcher, Gestures, Keyboards, System UI, Settings, Recents) and filters system packages out of **Activity → Top Apps Today**.
+- **Smart User-App-Only Counting & Advanced Activity Reports**:
+  - Automatically pauses screen-time counting when no user app is open (Home screen / Launcher, Gestures, Keyboards, System UI, Settings, Recents) and filters system packages out of reports.
+  - **Daily / Weekly / Monthly / Yearly Reports** (365-day retention) with **APK Usage Donut Pie Chart**, **Smart Reduce / Keep / Increase Advice** with 1-tap apply actions, and **A4 PDF Report Export**.
   - **Simultaneous Multi-Tablet Deduplication + Tablet-to-Tablet Wi-Fi Sync**: Disk-persisted 5-second slot bitsets (`DailyTimeSlots`) sync directly between a child's tablets over Wi-Fi (`UDP 48293`), count simultaneous 2-tablet use as **1x wall-clock time**, and enforce Time's Up even when all Admin phones are locked.
-- **Instant (~25ms) Closed-Loop Remote Controls**:
+- **Instant (~25ms) Closed-Loop Remote Controls & Alerts**:
   - **Lock / Unlock** & **LOCK ALL NOW / UNLOCK ALL** with direct UDP push (`CRAY_ACT`) + instant UDP confirmation ACK (`CRAY_ACK`) so buttons only flip once the child tablet actually confirms.
-  - **⏹️ Stop Current App** (with confirmation dialog & `Stopping...` ACK), **🔉 Vol- / 🔊 Vol+ / 🔇 Mute** with live media volume %, **🔄 Reset Today (0m)**, **🔋 Low Battery Alert (≤15%)**, **Optional Biometric / Face / PIN / Password App Lock** on `CRayAdmin`, Top-bar **🔄 Refresh**, and Alphabetical Stable Device List.
+  - **🙋 Child "Ask for More Time" Requests** (1-tap Approve/Deny banner in `CRayAdmin`), **🔔 "Find My Tablet" Loud Ring** (even when muted), **🆕 New App Installed Alerts** (with 1-tap Block/Allow & optional Auto-Block), **Child Profile Photos** synced across all Admin devices, **⏹️ Stop Current App**, **🔉 Vol- / 🔊 Vol+ / 🔇 Mute**, **🔄 Reset Today (0m)**, **🔋 Low Battery Alert (≤15%)**, **Optional Biometric / Face / PIN / Password App Lock** on `CRayAdmin`, and compact foldable GroupBox UI across all tabs.
 
 ### 7. Full Unicode & Myanmar Unicode Support
 - Bundles open-source **Noto Sans Myanmar (Regular & Bold)** across both `CRayAdmin` (Jetpack Compose typography) and `CRayChild` (overlay `TextView`s with generous line spacing) so **Myanmar Unicode** and other scripts render cleanly even on Honor/Xiaomi devices with custom or Zawgyi system themes.

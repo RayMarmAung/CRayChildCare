@@ -13,6 +13,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.fragment.app.FragmentActivity
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,13 +49,19 @@ import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.MoreTime
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Message
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -92,12 +100,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.cray.childcare.shared.data.FamilyRepository
 import com.cray.childcare.shared.face.FaceEnrollmentScreen
@@ -113,14 +131,23 @@ import com.cray.childcare.shared.model.ManagedDevice
 import com.cray.childcare.shared.model.MockingStyle
 import com.cray.childcare.shared.model.ReviewSheet
 import com.cray.childcare.shared.model.RewardMode
+import com.cray.childcare.shared.model.TimeRequestStatus
 import com.cray.childcare.shared.model.VoiceAnnouncement
+import com.cray.childcare.shared.ui.AdviceTone
+import com.cray.childcare.shared.ui.AppUsageSlice
 import com.cray.childcare.shared.ui.CRayTheme
 import com.cray.childcare.shared.ui.MockingFaceCanvas
 import com.cray.childcare.shared.ui.MockingSoundPlayer
 import com.cray.childcare.shared.ui.PdfSheetHelper
+import com.cray.childcare.shared.ui.ProfilePhotoHelper
+import com.cray.childcare.shared.ui.UsagePeriod
+import com.cray.childcare.shared.ui.UsageReportData
+import com.cray.childcare.shared.ui.UsageReportPdfExporter
 import com.cray.childcare.shared.ui.VoiceAnnouncementPlayer
 import com.cray.childcare.shared.ui.VoiceRecorderHelper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -173,6 +200,8 @@ private fun AdminAppRoot() {
     var broadcastMsgChild by remember { mutableStateOf<ChildProfile?>(null) }
     var starsChild by remember { mutableStateOf<ChildProfile?>(null) }
     var resettingChild by remember { mutableStateOf<ChildProfile?>(null) }
+    var deletingChild by remember { mutableStateOf<ChildProfile?>(null) }
+    var photoPickingChild by remember { mutableStateOf<ChildProfile?>(null) }
     val adminOpenedAtMs = remember { System.currentTimeMillis() }
     var lastPlayedChildReplyId by remember { mutableStateOf("") }
     var incomingChildReply by remember { mutableStateOf<Pair<ChildProfile, VoiceAnnouncement>?>(null) }
@@ -204,6 +233,32 @@ private fun AdminAppRoot() {
     ) { granted ->
         if (!granted) {
             Toast.makeText(context, "Camera permission needed to enroll face", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val childPhotoPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        val target = photoPickingChild
+        photoPickingChild = null
+        if (uri != null && target != null) {
+            scope.launch {
+                val encoded = withContext(Dispatchers.IO) {
+                    ProfilePhotoHelper.encodeUriToBase64(context, uri)
+                }
+                if (encoded != null) {
+                    val latest = children.find { it.id == target.id } ?: target
+                    repository.saveChild(
+                        latest.copy(
+                            profilePhotoBase64 = encoded,
+                            profilePhotoUpdatedAtMs = System.currentTimeMillis()
+                        )
+                    )
+                    Toast.makeText(context, "Updated ${latest.name}'s profile photo!", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Could not load selected photo", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
@@ -372,7 +427,12 @@ private fun AdminAppRoot() {
                         if (System.currentTimeMillis() - p.second > 8_000L) pendingGlobalLock = null
                     }
                 }
-                val anyLocked = devices.any { it.isLocked } || children.any { it.forceLocked } || devices.any { it.remoteForceLock }
+                val anyLocked = devices.any { it.isLocked } ||
+                    children.any { it.effectiveForceLocked() } ||
+                    devices.any { d ->
+                        val linked = children.find { it.id == d.activeChildId || it.id == d.assignedChildId } ?: children.firstOrNull()
+                        d.effectiveRemoteForceLock(linked)
+                    }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -426,6 +486,206 @@ private fun AdminAppRoot() {
                         Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(if (unlockingAll) "UNLOCKING..." else "UNLOCK ALL", fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                // Compact One-Tap Routine Strip on Children tab: Study Mode (45m) & Family/Dinner Mode (30m)
+                if (currentTab == AdminTab.CHILDREN && children.isNotEmpty()) {
+                    val nowMs = System.currentTimeMillis()
+                    val activeStudyUntil = children.maxOfOrNull { it.studyModeUntilMs } ?: 0L
+                    val activeFamilyUntil = children.maxOfOrNull { it.familyModeUntilMs } ?: 0L
+                    val studyActive = activeStudyUntil > nowMs
+                    val familyActive = activeFamilyUntil > nowMs
+                    val studyRemMin = (((activeStudyUntil - nowMs) / 60_000L) + 1L).coerceAtLeast(1L)
+                    val familyRemMin = (((activeFamilyUntil - nowMs) / 60_000L) + 1L).coerceAtLeast(1L)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
+                            .padding(horizontal = 16.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    if (studyActive) {
+                                        repository.setStudyModeForAll(0)
+                                        Toast.makeText(context, "📚 Study Mode turned OFF", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        repository.setStudyModeForAll(45)
+                                        Toast.makeText(context, "📚 Study Mode ON (45m) — Only Free/Study apps allowed!", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (studyActive) Color(0xFFE0F2F1) else Color.Transparent
+                            ),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.weight(1f).height(32.dp)
+                        ) {
+                            Text(
+                                text = if (studyActive) "📚 Study ON (${studyRemMin}m) ✕" else "📚 Study Mode (45m)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (studyActive) Color(0xFF00695C) else MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    if (familyActive) {
+                                        repository.setFamilyModeForAll(0)
+                                        Toast.makeText(context, "🍽️ Family Mode ended — unlocked!", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        repository.setFamilyModeForAll(30)
+                                        Toast.makeText(context, "🍽️ Family / Dinner Mode ON (30m — auto-unlocks!)", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (familyActive) Color(0xFFFFF3E0) else Color.Transparent
+                            ),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.weight(1f).height(32.dp)
+                        ) {
+                            Text(
+                                text = if (familyActive) "🍽️ Family ON (${familyRemMin}m) ✕" else "🍽️ Family Time (30m)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (familyActive) Color(0xFFE65100) else MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Live incoming child "Ask for More Time" request banner (1-tap Approve / Deny)
+            val pendingTimeReq = children.firstNotNullOfOrNull { c ->
+                val r = c.latestTimeRequest
+                if (r != null &&
+                    r.status == TimeRequestStatus.PENDING &&
+                    (System.currentTimeMillis() - r.timestamp) < 12 * 3600_000L
+                ) c to r else null
+            }
+            pendingTimeReq?.let { (reqChild, req) ->
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFE3F2FD)),
+                    elevation = CardDefaults.cardElevation(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "🙋 ${reqChild.name} asks for +${req.requestedMinutes}m",
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF0D47A1),
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                "\"${req.reason}\" (${req.deviceName})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF1565C0),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        repository.respondToTimeRequest(reqChild, approve = true)
+                                        Toast.makeText(context, "Approved +${req.requestedMinutes}m for ${reqChild.name}!", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) { Text("✓ Allow", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        repository.respondToTimeRequest(reqChild, approve = false)
+                                        Toast.makeText(context, "Declined ${reqChild.name}'s request", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) { Text("✕", fontSize = 11.sp, color = Color(0xFFC62828), fontWeight = FontWeight.Bold) }
+                        }
+                    }
+                }
+            }
+
+            // Live "New App Installed" Alert Banner (1-tap Block / Allow)
+            val newAppAlert = devices.firstNotNullOfOrNull { dev ->
+                dev.newlyInstalledApps.firstOrNull()?.let { app -> dev to app }
+            }
+            newAppAlert?.let { (alertDev, newApp) ->
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF8E1)),
+                    elevation = CardDefaults.cardElevation(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "🆕 New App on ${alertDev.deviceName}",
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFE65100),
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                            Text(
+                                "${newApp.appName} (${newApp.packageName})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF795548),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        repository.resolveNewAppAlert(alertDev, newApp, blockApp = true)
+                                        Toast.makeText(context, "Blocked ${newApp.appName}!", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) { Text("Block", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        repository.resolveNewAppAlert(alertDev, newApp, blockApp = false)
+                                        Toast.makeText(context, "Allowed ${newApp.appName}", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) { Text("Allow", fontSize = 11.sp) }
+                        }
                     }
                 }
             }
@@ -552,12 +812,17 @@ private fun AdminAppRoot() {
                         }
                     },
                     onEdit = { editingChild = it },
+                    onDelete = { deletingChild = it },
                     onManageBlockedApps = { managingAppsChild = it },
                     onSendLockMessage = { messagingChild = it },
                     onCallAllChildDevices = { callingTarget = it to null },
                     onMsgAllChildDevices = { broadcastMsgChild = it },
                     onOpenStars = { starsChild = it },
                     onResetToday = { resettingChild = it },
+                    onPickPhoto = { child ->
+                        photoPickingChild = child
+                        childPhotoPickerLauncher.launch("image/*")
+                    },
                     onEnrollFace = { child ->
                         val granted = ContextCompat.checkSelfPermission(
                             context,
@@ -626,6 +891,7 @@ private fun AdminAppRoot() {
                                 DeviceCommandType.VOLUME_DOWN -> "Volume - sent to ${device.deviceName}"
                                 DeviceCommandType.VOLUME_MUTE -> "Muted ${device.deviceName}"
                                 DeviceCommandType.SHOW_MESSAGE -> "Message sent to ${device.deviceName}!"
+                                DeviceCommandType.RING_DEVICE -> "🔔 Ringing ${device.deviceName} (even if muted)!"
                                 DeviceCommandType.NONE -> ""
                             }
                             if (label.isNotBlank()) {
@@ -638,7 +904,28 @@ private fun AdminAppRoot() {
                 AdminTab.ACTIVITY -> ActivityAndReportsTab(
                     children = children,
                     devices = devices,
-                    logs = logs
+                    logs = logs,
+                    onLowerLimit = { child, deltaMins ->
+                        scope.launch {
+                            val nextLimit = (child.dailyLimitMinutes - deltaMins).coerceAtLeast(15)
+                            repository.saveChild(child.copy(dailyLimitMinutes = nextLimit))
+                            Toast.makeText(
+                                context,
+                                "Lowered ${child.name}'s daily limit to ${nextLimit}m!",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    onAwardAdviceStar = { child ->
+                        scope.launch {
+                            repository.awardStar(child, "Great healthy screen-time habits! 🌟")
+                            Toast.makeText(
+                                context,
+                                "⭐ Awarded +1 star to ${child.name}!",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                 )
 
                 AdminTab.SETTINGS -> SettingsTab(
@@ -713,15 +1000,32 @@ private fun AdminAppRoot() {
                     repository.saveChild(updated)
                     editingChild = null
                 }
+            }
+        )
+    }
+
+    deletingChild?.let { child ->
+        AlertDialog(
+            onDismissRequest = { deletingChild = null },
+            title = { Text("Delete Child Profile?") },
+            text = {
+                Text("Remove ${child.name}'s profile, limits, and enrolled face data from this family?")
             },
-            onDelete = if (isExisting) {
-                {
-                    scope.launch {
-                        repository.deleteChild(child.id)
-                        editingChild = null
-                    }
-                }
-            } else null
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            repository.deleteChild(child.id)
+                            Toast.makeText(context, "Deleted ${child.name}'s profile", Toast.LENGTH_SHORT).show()
+                            deletingChild = null
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingChild = null }) { Text("Cancel") }
+            }
         )
     }
 
@@ -764,7 +1068,8 @@ private fun AdminAppRoot() {
                     repository.saveChild(
                         child.copy(
                             mockingMessage = newText,
-                            forceLocked = if (lockNow) true else child.forceLocked
+                            forceLocked = if (lockNow) true else child.forceLocked,
+                            forceLockedAtMs = if (lockNow) System.currentTimeMillis() else child.forceLockedAtMs
                         )
                     )
                     Toast.makeText(
@@ -995,18 +1300,121 @@ private fun OnboardingScreen(
 }
 
 @Composable
+private fun ChildProfileAvatar(
+    name: String,
+    avatarColorHex: Long,
+    profilePhotoBase64: String?,
+    size: Dp = 50.dp,
+    showCameraBadge: Boolean = false,
+    onClick: (() -> Unit)? = null
+) {
+    val photoBitmap = remember(profilePhotoBase64) {
+        ProfilePhotoHelper.decodeBase64ToBitmap(profilePhotoBase64)
+    }
+    Box(
+        modifier = Modifier
+            .size(size)
+            .let { if (onClick != null) it.clickable(onClick = onClick) else it },
+        contentAlignment = Alignment.Center
+    ) {
+        if (photoBitmap != null) {
+            Image(
+                bitmap = photoBitmap.asImageBitmap(),
+                contentDescription = "$name profile photo",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .border(2.dp, Color(avatarColorHex), CircleShape)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .background(Color(avatarColorHex)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = name.take(1).uppercase().ifBlank { "?" },
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.titleMedium
+                )
+            }
+        }
+        if (showCameraBadge) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PhotoCamera,
+                    contentDescription = "Change photo",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(11.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactChildActionTile(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    containerColor: Color = Color.Transparent,
+    borderColor: Color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
+    contentColor: Color = MaterialTheme.colorScheme.primary,
+    iconContent: @Composable () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .height(54.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(containerColor)
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        iconContent()
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            fontSize = 9.5.sp,
+            lineHeight = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = contentColor,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
 private fun ChildrenTab(
     children: List<ChildProfile>,
     devices: List<ManagedDevice>,
     onExtendTime: (ChildProfile) -> Unit,
     onToggleLock: (ChildProfile, Boolean) -> Unit,
     onEdit: (ChildProfile) -> Unit,
+    onDelete: (ChildProfile) -> Unit,
     onManageBlockedApps: (ChildProfile) -> Unit,
     onSendLockMessage: (ChildProfile) -> Unit,
     onCallAllChildDevices: (ChildProfile) -> Unit,
     onMsgAllChildDevices: (ChildProfile) -> Unit,
     onOpenStars: (ChildProfile) -> Unit,
     onResetToday: (ChildProfile) -> Unit,
+    onPickPhoto: (ChildProfile) -> Unit,
     onEnrollFace: (ChildProfile) -> Unit
 ) {
     var pendingChildLock by remember { mutableStateOf<Map<String, Pair<Boolean, Long>>>(emptyMap()) }
@@ -1064,27 +1472,26 @@ private fun ChildrenTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(child.avatarColorHex)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    child.name.take(1).uppercase(),
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold,
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                            }
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            ChildProfileAvatar(
+                                name = child.name,
+                                avatarColorHex = child.avatarColorHex,
+                                profilePhotoBase64 = child.profilePhotoBase64,
+                                size = 50.dp,
+                                showCameraBadge = true,
+                                onClick = { onPickPhoto(child) }
+                            )
                             Spacer(Modifier.width(12.dp))
                             Column {
                                 Text(
                                     "${child.name} ${child.mockingStyle.emoji}",
                                     style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
                                     "Shared today: ${child.formattedUsedTime()} / ${child.formattedAllowedTime()}",
@@ -1107,8 +1514,21 @@ private fun ChildrenTab(
                                     fontWeight = FontWeight.Bold
                                 )
                             }
-                            IconButton(onClick = { onEdit(child) }) {
+                            IconButton(
+                                onClick = { onEdit(child) },
+                                modifier = Modifier.size(36.dp)
+                            ) {
                                 Icon(Icons.Default.Edit, contentDescription = "Edit")
+                            }
+                            IconButton(
+                                onClick = { onDelete(child) },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = "Delete Child Profile",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
                             }
                         }
                     }
@@ -1167,33 +1587,143 @@ private fun ChildrenTab(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
+                    // Row 1: Extend, Face, Apps, Lock Text, Stars, Reset Today
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        OutlinedButton(
+                        CompactChildActionTile(
+                            label = "Extend",
                             onClick = { onExtendTime(child) },
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("+Extend")
+                            Icon(
+                                Icons.Default.MoreTime,
+                                contentDescription = "Extend Time",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(17.dp)
+                            )
                         }
-                        OutlinedButton(
+                        CompactChildActionTile(
+                            label = "Face",
                             onClick = { onEnrollFace(child) },
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.Default.Face, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Face")
+                            Icon(
+                                Icons.Default.Face,
+                                contentDescription = "Enroll Face",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(17.dp)
+                            )
                         }
-                        val linkedOnline = devices.filter {
-                            it.isOnline() && (it.assignedChildId == child.id || it.activeChildId == child.id || children.size == 1)
+                        CompactChildActionTile(
+                            label = "Apps",
+                            onClick = { onManageBlockedApps(child) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                Icons.Default.Block,
+                                contentDescription = "Manage Apps",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(17.dp)
+                            )
                         }
-                        val confirmedLocked = if (linkedOnline.isNotEmpty()) {
-                            linkedOnline.any { it.isLocked }
-                        } else {
-                            child.forceLocked
+                        CompactChildActionTile(
+                            label = "Lock Text",
+                            onClick = { onSendLockMessage(child) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                Icons.Default.Message,
+                                contentDescription = "Lock Text",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(17.dp)
+                            )
                         }
-                        val pendingPair = pendingChildLock[child.id]
+                        CompactChildActionTile(
+                            label = "Stars",
+                            onClick = { onOpenStars(child) },
+                            containerColor = Color(0xFFFFF8E1),
+                            borderColor = Color(0xFFFFB300),
+                            contentColor = Color(0xFFE65100),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.Star,
+                                    contentDescription = "Stars",
+                                    tint = Color(0xFFFF8F00),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "${child.starsBalance}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFFE65100)
+                                )
+                            }
+                        }
+                        CompactChildActionTile(
+                            label = "Reset Today",
+                            onClick = { onResetToday(child) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                Icons.Default.Refresh,
+                                contentDescription = "Reset Today",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                    }
+
+                    // Row 2: Msg All, Call All, Lock / Unlock
+                    val linkedOnline = devices.filter {
+                        it.isOnline() && (it.assignedChildId == child.id || it.activeChildId == child.id || children.size == 1)
+                    }
+                    val confirmedLocked = if (linkedOnline.isNotEmpty()) {
+                        linkedOnline.any { it.isLocked }
+                    } else {
+                        child.effectiveForceLocked()
+                    }
+                    val pendingPair = pendingChildLock[child.id]
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Button(
+                            onClick = { onMsgAllChildDevices(child) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2)),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.weight(1f).height(40.dp)
+                        ) {
+                            Text(
+                                "💬 Msg All",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Button(
+                            onClick = { onCallAllChildDevices(child) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE91E63)),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.weight(1f).height(40.dp)
+                        ) {
+                            Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                "Call All",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         Button(
                             onClick = {
                                 val nextLocked = !confirmedLocked
@@ -1209,85 +1739,26 @@ private fun ChildrenTab(
                                     else -> MaterialTheme.colorScheme.error
                                 }
                             ),
-                            modifier = Modifier.weight(1f)
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.weight(1f).height(40.dp)
                         ) {
                             Icon(
                                 if (confirmedLocked) Icons.Default.LockOpen else Icons.Default.Lock,
                                 contentDescription = null,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
-                            Spacer(Modifier.width(4.dp))
+                            Spacer(Modifier.width(3.dp))
                             Text(
                                 when {
                                     pendingPair != null -> if (pendingPair.first) "Locking..." else "Unlocking..."
                                     confirmedLocked -> "Unlock"
                                     else -> "Lock"
                                 },
-                                maxLines = 1
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = { onManageBlockedApps(child) },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.Block, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("Apps", style = MaterialTheme.typography.labelMedium)
-                        }
-                        OutlinedButton(
-                            onClick = { onSendLockMessage(child) },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.Message, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("Lock Text", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Button(
-                            onClick = { onMsgAllChildDevices(child) },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2)),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("💬 Msg All", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                        }
-                        Button(
-                            onClick = { onCallAllChildDevices(child) },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE91E63)),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Call All", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Button(
-                            onClick = { onOpenStars(child) },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF8F00)),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("⭐ Stars (${child.starsBalance})", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                        }
-                        OutlinedButton(
-                            onClick = { onResetToday(child) },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("🔄 Reset Today", style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
@@ -1381,280 +1852,320 @@ private fun DevicesTab(
     val sortedDevices = remember(devices) {
         devices.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
     }
+    var expandedDeviceControls by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         items(sortedDevices, key = { it.deviceId }) { device ->
             val online = device.isOnline()
+            val controlsExpanded = device.deviceId in expandedDeviceControls
+            val runningApps = device.activeRunningApps
+                .ifEmpty { listOfNotNull(device.currentForegroundApp.ifBlank { null }) }
+            val activeChildLabel = device.activeChildName ?: device.assignedChildName ?: "None"
+            val volLabel = if (device.mediaVolumePercent >= 0) "Vol ${device.mediaVolumePercent}%" else "Vol --"
+
             Card(elevation = CardDefaults.cardElevation(2.dp)) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    modifier = Modifier
+                        .padding(12.dp)
+                        .animateContentSize(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    // Compact Header Row: Device Name + Metadata + Online Pill + Delete
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(device.deviceName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            Text(
-                                "${device.manufacturer} ${device.model} • Battery ${device.batteryPercent}%",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (online) Color(0xFF2E7D32) else Color(0xFF757575))
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    if (online) "ONLINE" else "OFFLINE",
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            IconButton(onClick = { deviceToDelete = device }) {
-                                Icon(
-                                    Icons.Default.Delete,
-                                    contentDescription = "Remove Device",
-                                    tint = MaterialTheme.colorScheme.error
-                                )
-                            }
-                        }
-                    }
-
-                    val runningApps = device.activeRunningApps
-                        .ifEmpty { listOfNotNull(device.currentForegroundApp.ifBlank { null }) }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (online && runningApps.isNotEmpty()) Color(0xFFE3F2FD) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Text(
-                            text = if (runningApps.isNotEmpty()) {
-                                "📱 Running Apps (${runningApps.size}):"
-                            } else {
-                                "📱 Running Apps: Idle / Home Screen"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = if (online && runningApps.isNotEmpty()) Color(0xFF0D47A1) else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        runningApps.forEach { appLabel ->
-                            Text(
-                                text = "• $appLabel",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                color = Color(0xFF1565C0)
-                            )
-                        }
-                    }
-                    Text(
-                        text = "Active child: ${device.activeChildName ?: device.assignedChildName ?: "None"}",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-
-                    // Quick Remote Controls Row 1: Stop Current App (with confirmation) + Msg + Call
-                    val isStopping = pendingDeviceStop.containsKey(device.deviceId)
-                    val linkedChildForCall = children.find {
-                        it.id == device.activeChildId || it.id == device.assignedChildId
-                    } ?: children.firstOrNull()
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Button(
-                            onClick = { if (!isStopping) deviceToStop = device },
-                            enabled = !isStopping,
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE65100)),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f).height(36.dp)
-                        ) {
-                            if (isStopping) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(13.dp),
-                                    strokeWidth = 2.dp,
-                                    color = Color.White
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("Stopping...", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                            } else {
-                                Text("⏹️ Stop", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                        Button(
-                            onClick = { deviceToMessage = device },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2)),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f).height(36.dp)
-                        ) {
-                            Text("💬 Msg", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                        }
-                        Button(
-                            onClick = {
-                                if (linkedChildForCall != null) {
-                                    onVoiceCall(linkedChildForCall, device)
-                                } else {
-                                    Toast.makeText(context, "Add a child profile first", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE91E63)),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f).height(36.dp)
-                        ) {
-                            Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("Call", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                        }
-                    }
-
-                    // Quick Remote Controls Row 2: Volume Down / Level / Up / Mute
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedButton(
-                            onClick = { onSendCommand(device, DeviceCommandType.VOLUME_DOWN, "") },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.weight(1f).height(34.dp)
-                        ) {
-                            Text("🔉 Vol-", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                        }
-                        Text(
-                            text = if (device.mediaVolumePercent >= 0) "${device.mediaVolumePercent}%" else "Vol",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 4.dp)
-                        )
-                        OutlinedButton(
-                            onClick = { onSendCommand(device, DeviceCommandType.VOLUME_UP, "") },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.weight(1f).height(34.dp)
-                        ) {
-                            Text("🔊 Vol+", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                        }
-                        OutlinedButton(
-                            onClick = { onSendCommand(device, DeviceCommandType.VOLUME_MUTE, "") },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.weight(1f).height(34.dp)
-                        ) {
-                            Text("🔇 Mute", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                        }
-                    }
-
-                    // Face Recognition ON/OFF (Shared Phone vs Dedicated Child Tablet)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (device.faceRecognitionRequired) "Face Recognition: ON" else "Face Recognition: OFF (Dedicated Tablet)",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold
+                                device.deviceName,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (device.faceRecognitionRequired) {
-                                    "Shared phone — checks camera for child vs adult"
-                                } else {
-                                    "Always tracks: ${device.assignedChildName ?: children.firstOrNull()?.name ?: "First child"}"
-                                },
+                                "${device.manufacturer} ${device.model} • 🔋${device.batteryPercent}% • $activeChildLabel",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Switch(
-                            checked = device.faceRecognitionRequired,
-                            onCheckedChange = { requireFace ->
-                                val defaultChild = children.find { it.id == device.assignedChildId }
-                                    ?: children.firstOrNull()
-                                onUpdateDeviceMode(device, requireFace, if (requireFace) null else defaultChild)
+                        Spacer(Modifier.width(6.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (online) Color(0xFF2E7D32) else Color(0xFF757575))
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    if (online) "ONLINE" else "OFFLINE",
+                                    color = Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
+                            IconButton(
+                                onClick = { deviceToDelete = device },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = "Remove Device",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Compact Running Apps Strip
+                    val shortApps = runningApps.map { it.substringBefore(" (") }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                if (online && shortApps.isNotEmpty()) Color(0xFFE3F2FD)
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                            )
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (shortApps.isNotEmpty()) {
+                                "📱 (${shortApps.size}) ${shortApps.joinToString(" • ")}"
+                            } else {
+                                "📱 Idle / Home Screen"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (shortApps.isNotEmpty()) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (online && shortApps.isNotEmpty()) Color(0xFF0D47A1) else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
 
-                    // If Dedicated Tablet Mode & multiple children exist, allow tapping to pick which child owns this tablet
-                    if (!device.faceRecognitionRequired && children.size > 1) {
+                    // Foldable Remote Controls GroupBox
+                    val isStopping = pendingDeviceStop.containsKey(device.deviceId)
+                    val linkedChildForCall = children.find {
+                        it.id == device.activeChildId || it.id == device.assignedChildId
+                    } ?: children.firstOrNull()
+
+                    EditSectionGroupBox(
+                        title = "🎛️ Controls",
+                        subtitle = "$volLabel • ${if (device.faceRecognitionRequired) "Face ON" else "Dedicated"} • ${if (device.iconHidden) "Icon Hidden" else "Icon Shown"}",
+                        expanded = controlsExpanded,
+                        onToggleExpand = {
+                            expandedDeviceControls = if (controlsExpanded) {
+                                expandedDeviceControls - device.deviceId
+                            } else {
+                                expandedDeviceControls + device.deviceId
+                            }
+                        }
+                    ) {
+                        // Row 1: Stop, Vol-, Vol+, Mute
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Button(
+                                onClick = { if (!isStopping) deviceToStop = device },
+                                enabled = !isStopping,
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE65100)),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(34.dp)
+                            ) {
+                                if (isStopping) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color.White
+                                    )
+                                } else {
+                                    Text("⏹ Stop", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { onSendCommand(device, DeviceCommandType.VOLUME_DOWN, "") },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(34.dp)
+                            ) {
+                                Text("🔉 Vol-", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { onSendCommand(device, DeviceCommandType.VOLUME_UP, "") },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(34.dp)
+                            ) {
+                                Text("🔊 Vol+", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { onSendCommand(device, DeviceCommandType.VOLUME_MUTE, "") },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(34.dp)
+                            ) {
+                                Text("🔇 Mute", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                        }
+
+                        // Row 2: Msg, Call, Find Tablet Ring
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            children.forEach { child ->
-                                val selected = device.assignedChildId == child.id
-                                OutlinedButton(
-                                    onClick = { onUpdateDeviceMode(device, false, child) },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(
-                                        if (selected) "✓ ${child.name}" else child.name,
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
+                            Button(
+                                onClick = { deviceToMessage = device },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2)),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(36.dp)
+                            ) {
+                                Text("💬 Msg", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                            Button(
+                                onClick = {
+                                    if (linkedChildForCall != null) {
+                                        onVoiceCall(linkedChildForCall, device)
+                                    } else {
+                                        Toast.makeText(context, "Add a child profile first", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE91E63)),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(36.dp)
+                            ) {
+                                Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(13.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Call", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                            Button(
+                                onClick = { onSendCommand(device, DeviceCommandType.RING_DEVICE, "") },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B)),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(36.dp)
+                            ) {
+                                Text("🔔 Ring", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                        }
+
+                        // Row 3: Show/Hide Icon + Face Recognition ON/OFF
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { onToggleIconHidden(device) },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(36.dp)
+                            ) {
+                                Icon(
+                                    if (device.iconHidden) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    if (device.iconHidden) "Show Icon" else "Hide Icon",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val requireFace = !device.faceRecognitionRequired
+                                    val defaultChild = children.find { it.id == device.assignedChildId }
+                                        ?: children.firstOrNull()
+                                    onUpdateDeviceMode(device, requireFace, if (requireFace) null else defaultChild)
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (device.faceRecognitionRequired)
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                                    else Color.Transparent
+                                ),
+                                modifier = Modifier.weight(1f).height(36.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Face,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    if (device.faceRecognitionRequired) "Face: ON" else "Face: OFF",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        // If Dedicated Tablet Mode (Face OFF) & multiple children exist, allow picking assigned child
+                        if (!device.faceRecognitionRequired && children.size > 1) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                children.forEach { child ->
+                                    val selected = device.assignedChildId == child.id
+                                    OutlinedButton(
+                                        onClick = { onUpdateDeviceMode(device, false, child) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text(
+                                            if (selected) "✓ ${child.name}" else child.name,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    // Bottom Row (always visible): Lock / Unlock
+                    val devPending = pendingDeviceLock[device.deviceId]
+                    Button(
+                        onClick = {
+                            val nextLocked = !device.isLocked
+                            pendingDeviceLock = pendingDeviceLock + (device.deviceId to (nextLocked to System.currentTimeMillis()))
+                            onToggleRemoteLock(device, nextLocked)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = when {
+                                devPending != null -> Color(0xFFF57C00)
+                                device.isLocked -> Color(0xFF2E7D32)
+                                else -> MaterialTheme.colorScheme.error
+                            }
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.fillMaxWidth().height(38.dp)
                     ) {
-                        OutlinedButton(
-                            onClick = { onToggleIconHidden(device) },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                if (device.iconHidden) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (device.iconHidden) "Show Icon" else "Hide Icon")
-                        }
-                        val devPending = pendingDeviceLock[device.deviceId]
-                        Button(
-                            onClick = {
-                                val nextLocked = !device.isLocked
-                                pendingDeviceLock = pendingDeviceLock + (device.deviceId to (nextLocked to System.currentTimeMillis()))
-                                onToggleRemoteLock(device, nextLocked)
+                        Icon(
+                            if (device.isLocked) Icons.Default.LockOpen else Icons.Default.Lock,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            when {
+                                devPending != null -> if (devPending.first) "Locking..." else "Unlocking..."
+                                device.isLocked -> "Unlock"
+                                else -> "Lock Now"
                             },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = when {
-                                    devPending != null -> Color(0xFFF57C00)
-                                    device.isLocked -> Color(0xFF2E7D32)
-                                    else -> MaterialTheme.colorScheme.error
-                                }
-                            ),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                if (device.isLocked) Icons.Default.LockOpen else Icons.Default.Lock,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                when {
-                                    devPending != null -> if (devPending.first) "Locking..." else "Unlocking..."
-                                    device.isLocked -> "Unlock"
-                                    else -> "Lock Now"
-                                }
-                            )
-                        }
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }
@@ -1725,170 +2236,414 @@ private fun DevicesTab(
 }
 
 @Composable
+private fun AppUsagePieChart(
+    slices: List<AppUsageSlice>,
+    centerLabel: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier.size(112.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val strokeW = 24.dp.toPx()
+                val arcSize = Size(size.width - strokeW, size.height - strokeW)
+                val topLeft = Offset(strokeW / 2f, strokeW / 2f)
+                var startAngle = -90f
+                slices.forEach { slice ->
+                    val sweep = ((slice.percent / 100f) * 360f).coerceAtLeast(2f)
+                    drawArc(
+                        color = Color(slice.colorHex),
+                        startAngle = startAngle,
+                        sweepAngle = sweep,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = Stroke(width = strokeW)
+                    )
+                    startAngle += sweep
+                }
+            }
+            Text(
+                text = centerLabel,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.ExtraBold,
+                textAlign = TextAlign.Center
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            slices.forEach { slice ->
+                val mins = (slice.seconds / 60L).coerceAtLeast(1L)
+                val pctInt = slice.percent.toInt().coerceAtLeast(1)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(Color(slice.colorHex))
+                        )
+                        Text(
+                            text = slice.appName,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = "${mins}m ($pctInt%)",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ActivityAndReportsTab(
     children: List<ChildProfile>,
     devices: List<ManagedDevice>,
-    logs: List<ActivityLog>
+    logs: List<ActivityLog>,
+    onLowerLimit: (ChildProfile, Int) -> Unit,
+    onAwardAdviceStar: (ChildProfile) -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showReports by remember { mutableStateOf(true) }
+    var selectedPeriod by remember { mutableStateOf(UsagePeriod.WEEKLY) }
+    var pendingPdfReport by remember { mutableStateOf<UsageReportData?>(null) }
+    var expandedPieByChild by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     val fmt = remember { SimpleDateFormat("MMM d, HH:mm:ss", Locale.getDefault()) }
     val allDeviceApps = remember(devices) {
         devices.flatMap { it.installedApps }.associateBy { it.packageName }
     }
 
+    val pdfExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        val report = pendingPdfReport
+        pendingPdfReport = null
+        if (uri != null && report != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    UsageReportPdfExporter.exportReportToPdf(context, uri, report, logs)
+                }
+                Toast.makeText(
+                    context,
+                    if (ok) "PDF report exported for ${report.child.name}!" else "Failed to export PDF report",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    val resolveAppName: (String) -> String = remember(allDeviceApps) {
+        { pkg ->
+            allDeviceApps[pkg]?.appName
+                ?: POPULAR_APP_PRESETS.find { it.packageName == pkg }?.appName
+                ?: pkg.substringAfterLast('.')
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
+        // Compact top mode switcher: Reports vs Live Log
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (showReports) {
-                Button(onClick = { showReports = true }, modifier = Modifier.weight(1f)) {
-                    Text("Weekly Reports")
-                }
-                OutlinedButton(onClick = { showReports = false }, modifier = Modifier.weight(1f)) {
-                    Text("Live Log (${logs.size})")
-                }
+                Button(
+                    onClick = { showReports = true },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(36.dp)
+                ) { Text("📊 Usage Reports", style = MaterialTheme.typography.labelMedium) }
+                OutlinedButton(
+                    onClick = { showReports = false },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(36.dp)
+                ) { Text("📜 Live Log (${logs.size})", style = MaterialTheme.typography.labelMedium) }
             } else {
-                OutlinedButton(onClick = { showReports = true }, modifier = Modifier.weight(1f)) {
-                    Text("Weekly Reports")
-                }
-                Button(onClick = { showReports = false }, modifier = Modifier.weight(1f)) {
-                    Text("Live Log (${logs.size})")
-                }
+                OutlinedButton(
+                    onClick = { showReports = true },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(36.dp)
+                ) { Text("📊 Usage Reports", style = MaterialTheme.typography.labelMedium) }
+                Button(
+                    onClick = { showReports = false },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(36.dp)
+                ) { Text("📜 Live Log (${logs.size})", style = MaterialTheme.typography.labelMedium) }
             }
         }
 
         if (showReports) {
+            // Compact 4-way Period Selector: Daily | Weekly | Monthly | Yearly
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp)
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                UsagePeriod.entries.forEach { period ->
+                    val selected = selectedPeriod == period
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                if (selected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                            )
+                            .clickable { selectedPeriod = period },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = period.label,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
             if (children.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
-                    Text("Add a child to see weekly screen time charts and top apps.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Add a child to see daily, weekly, monthly & yearly reports.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             } else {
-                val last7Days = remember {
-                    val today = java.time.LocalDate.now()
-                    (6 downTo 0).map { offset -> today.minusDays(offset.toLong()) }
-                }
                 LazyColumn(
-                    modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(children, key = { it.id }) { child ->
+                        val report = remember(child, selectedPeriod, allDeviceApps) {
+                            UsageReportPdfExporter.buildUsageReportData(
+                                child = child,
+                                period = selectedPeriod,
+                                appNameResolver = resolveAppName
+                            )
+                        }
+                        val pieExpanded = expandedPieByChild[child.id] ?: true
+
                         Card(elevation = CardDefaults.cardElevation(2.dp)) {
                             Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                // Compact Child Header + KPI summary + Export PDF button
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        "${child.name} — 7-Day Screen Time",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        "Today: ${child.formattedUsedTime()}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-
-                                // 7-Day Bar Chart
-                                val values = last7Days.map { date ->
-                                    val key = date.toString()
-                                    if (key == java.time.LocalDate.now().toString()) {
-                                        (child.effectiveUsedSecondsToday() / 60L).toInt()
-                                    } else {
-                                        child.dailyHistoryMinutes[key] ?: 0
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        ChildProfileAvatar(
+                                            name = child.name,
+                                            avatarColorHex = child.avatarColorHex,
+                                            profilePhotoBase64 = child.profilePhotoBase64,
+                                            size = 38.dp
+                                        )
+                                        Column {
+                                            Text(
+                                                "${child.name} • ${selectedPeriod.label}",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                "Total ${UsageReportPdfExporter.formatMinutes(report.totalMinutes)} • Avg ${UsageReportPdfExporter.formatMinutes(report.averageDailyMinutes)}/d • Limit ${UsageReportPdfExporter.formatMinutes(report.dailyLimitMinutes)}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            pendingPdfReport = report
+                                            val safeName = child.name.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "Child" }
+                                            val fileName = "CRayReport_${safeName}_${selectedPeriod.label}_${java.time.LocalDate.now()}.pdf"
+                                            pdfExportLauncher.launch(fileName)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(32.dp)
+                                    ) {
+                                        Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("PDF", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
                                 }
-                                val maxVal = (values.maxOrNull() ?: 60).coerceAtLeast(child.dailyLimitMinutes).coerceAtLeast(30)
 
-                                Row(
+                                // Smart Advice Banner (Reduce / Keep / Increase)
+                                val (advBg, advFg, advEmoji) = when (report.advice.tone) {
+                                    AdviceTone.REDUCE -> Triple(Color(0xFFFFEBEE), Color(0xFFB71C1C), "📉")
+                                    AdviceTone.INCREASE -> Triple(Color(0xFFE3F2FD), Color(0xFF0D47A1), "📈")
+                                    AdviceTone.KEEP -> Triple(Color(0xFFE8F5E9), Color(0xFF1B5E20), "✅")
+                                    AdviceTone.NEUTRAL -> Triple(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f), MaterialTheme.colorScheme.onSurfaceVariant, "📊")
+                                }
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(130.dp),
-                                    horizontalArrangement = Arrangement.SpaceEvenly,
-                                    verticalAlignment = Alignment.Bottom
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(advBg)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
-                                    last7Days.forEachIndexed { idx, date ->
-                                        val mins = values[idx]
-                                        val frac = (mins.toFloat() / maxVal.toFloat()).coerceIn(0.05f, 1f)
-                                        val overLimit = mins >= child.dailyLimitMinutes
-                                        Column(
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.Bottom,
-                                            modifier = Modifier.weight(1f)
+                                    Text(
+                                        "$advEmoji ${report.advice.headline}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = advFg
+                                    )
+                                    Text(
+                                        report.advice.detail,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = advFg
+                                    )
+                                    if (report.advice.tone == AdviceTone.REDUCE && child.dailyLimitMinutes > 15) {
+                                        OutlinedButton(
+                                            onClick = { onLowerLimit(child, 15) },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                            modifier = Modifier.padding(top = 4.dp).height(30.dp)
                                         ) {
-                                            Text(
-                                                "${mins}m",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (overLimit) Color(0xFFD32F2F) else MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                            Spacer(Modifier.height(4.dp))
-                                            Box(
-                                                modifier = Modifier
-                                                    .width(22.dp)
-                                                    .height((82 * frac).dp)
-                                                    .clip(RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp))
-                                                    .background(
-                                                        if (overLimit) Color(0xFFE53935)
-                                                        else Color(child.avatarColorHex)
-                                                    )
-                                            )
-                                            Spacer(Modifier.height(4.dp))
-                                            Text(
-                                                date.dayOfWeek.name.take(3),
-                                                style = MaterialTheme.typography.labelSmall
-                                            )
+                                            Text("⚡ Lower Daily Limit -15m", fontSize = 11.sp, color = advFg, fontWeight = FontWeight.Bold)
+                                        }
+                                    } else if (report.advice.tone == AdviceTone.INCREASE) {
+                                        OutlinedButton(
+                                            onClick = { onAwardAdviceStar(child) },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                            modifier = Modifier.padding(top = 4.dp).height(30.dp)
+                                        ) {
+                                            Text("⭐ Award +1 Star Reward", fontSize = 11.sp, color = advFg, fontWeight = FontWeight.Bold)
                                         }
                                     }
                                 }
 
-                                // Top Apps Today (exclude system/gesture/keyboard/launcher packages)
-                                val topApps = child.effectiveTopAppsSecondsToday()
-                                    .entries
-                                    .filterNot { (pkg, _) ->
-                                        com.cray.childcare.shared.model.SystemAppFilter.isSystemOrNonUserPackage(pkg)
-                                    }
-                                    .sortedByDescending { it.value }
-                                    .take(5)
-                                if (topApps.isNotEmpty()) {
-                                    Text(
-                                        "Top Apps Today",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    val maxAppSec = topApps.first().value.coerceAtLeast(1L)
-                                    topApps.forEach { (pkg, secs) ->
-                                        val label = allDeviceApps[pkg]?.appName
-                                            ?: POPULAR_APP_PRESETS.find { it.packageName == pkg }?.appName
-                                            ?: pkg.substringAfterLast('.')
-                                        val mins = (secs / 60L).coerceAtLeast(1L)
-                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween
-                                            ) {
-                                                Text(label, style = MaterialTheme.typography.bodySmall)
-                                                Text("${mins}m", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
-                                            }
-                                            LinearProgressIndicator(
-                                                progress = { (secs.toFloat() / maxAppSec.toFloat()).coerceIn(0f, 1f) },
-                                                modifier = Modifier.fillMaxWidth().height(5.dp)
+                                // Usage Visualization: Daily Progress vs Bar Chart (Weekly / Monthly / Yearly)
+                                if (selectedPeriod == UsagePeriod.DAILY) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                "Today: ${child.formattedUsedTime()}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                "Limit: ${child.formattedAllowedTime()}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                         }
+                                        LinearProgressIndicator(
+                                            progress = { child.progressFraction() },
+                                            modifier = Modifier.fillMaxWidth().height(10.dp).clip(RoundedCornerShape(5.dp)),
+                                            color = if (child.isTimeUp()) Color(0xFFE53935) else Color(child.avatarColorHex)
+                                        )
                                     }
                                 } else {
-                                    Text(
-                                        "No app usage recorded today yet.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    val maxVal = (report.buckets.maxOfOrNull { it.minutes } ?: 60)
+                                        .coerceAtLeast(if (selectedPeriod == UsagePeriod.WEEKLY) report.dailyLimitMinutes else 60)
+                                        .coerceAtLeast(30)
+                                    val isCompactYearly = selectedPeriod == UsagePeriod.YEARLY
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(112.dp),
+                                        horizontalArrangement = Arrangement.SpaceEvenly,
+                                        verticalAlignment = Alignment.Bottom
+                                    ) {
+                                        report.buckets.forEach { bucket ->
+                                            val frac = (bucket.minutes.toFloat() / maxVal.toFloat()).coerceIn(0.04f, 1f)
+                                            val overLimit = bucket.targetMinutes > 0 && bucket.minutes >= bucket.targetMinutes
+                                            Column(
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.Bottom,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Text(
+                                                    text = if (bucket.minutes >= 60) "${bucket.minutes / 60}h" else "${bucket.minutes}m",
+                                                    fontSize = if (isCompactYearly) 8.5.sp else 10.sp,
+                                                    color = if (overLimit) Color(0xFFD32F2F) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1
+                                                )
+                                                Spacer(Modifier.height(2.dp))
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(if (isCompactYearly) 12.dp else 22.dp)
+                                                        .height((72 * frac).dp)
+                                                        .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
+                                                        .background(
+                                                            if (overLimit) Color(0xFFE53935)
+                                                            else Color(child.avatarColorHex)
+                                                        )
+                                                )
+                                                Spacer(Modifier.height(2.dp))
+                                                Text(
+                                                    text = if (isCompactYearly) bucket.label.take(1) else bucket.label,
+                                                    fontSize = if (isCompactYearly) 9.sp else 10.sp,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Foldable APK Usage Pie Chart
+                                EditSectionGroupBox(
+                                    title = "🥧 App Usage Pie Chart (${report.appSlices.size})",
+                                    subtitle = if (report.appSlices.isEmpty()) "No app usage recorded today"
+                                    else report.appSlices.take(3).joinToString(" • ") { "${it.appName} ${it.percent.toInt()}%" },
+                                    expanded = pieExpanded,
+                                    onToggleExpand = {
+                                        expandedPieByChild = expandedPieByChild + (child.id to !pieExpanded)
+                                    }
+                                ) {
+                                    if (report.appSlices.isEmpty()) {
+                                        Text(
+                                            "No user app usage recorded today yet.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    } else {
+                                        AppUsagePieChart(
+                                            slices = report.appSlices,
+                                            centerLabel = child.formattedUsedTime()
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1902,12 +2657,12 @@ private fun ActivityAndReportsTab(
                 }
             } else {
                 LazyColumn(
-                    modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     items(logs, key = { it.id }) { log ->
                         Card(elevation = CardDefaults.cardElevation(1.dp)) {
-                            Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween
@@ -1928,8 +2683,8 @@ private fun ActivityAndReportsTab(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                Spacer(Modifier.height(4.dp))
-                                Text(log.message, style = MaterialTheme.typography.bodyMedium)
+                                Spacer(Modifier.height(2.dp))
+                                Text(log.message, style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
@@ -1957,74 +2712,24 @@ private fun SettingsTab(
     var interval by remember(settings.checkIntervalSeconds) { mutableIntStateOf(settings.checkIntervalSeconds) }
     var threshold by remember(settings.faceMatchThreshold) { mutableFloatStateOf(settings.faceMatchThreshold) }
     var cloudUrl by remember(savedCloudUrl) { mutableStateOf(savedCloudUrl) }
+    var expandedSection by remember { mutableStateOf<String?>(null) }
+    val toggleSection: (String) -> Unit = { key ->
+        expandedSection = if (expandedSection == key) null else key
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Optional Parent App Lock (Fingerprint / Face Unlock / Device PIN-Password / Parent PIN)
+        // Compact Top Card: Family Pairing Code + App Lock toggle
         Card(elevation = CardDefaults.cardElevation(2.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        "🔒 Protect CRayAdmin App",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        "Require Fingerprint, Face Unlock, Device PIN/Password, or Parent PIN to open CRayAdmin on this phone.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(checked = adminAppLockEnabled, onCheckedChange = onToggleAdminAppLock)
-            }
-        }
-
-        Card(elevation = CardDefaults.cardElevation(2.dp)) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Family Pairing Code", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = settings.familyCode,
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    OutlinedButton(onClick = onCopyCode) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Copy")
-                    }
-                }
-                Text(
-                    text = if (isCloudAvailable) {
-                        "Cloud Sync is ACTIVE (works anywhere over 4G/5G Mobile Data or Wi-Fi!)."
-                    } else {
-                        "Home Wi-Fi Auto-Sync is active (Admin IP: ${wifiIp.ifBlank { "Connect to Wi-Fi" }}). Add a free Cloud Sync URL below to also work over 4G/5G Mobile Data!"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-
-        // Sync Mode Card: Wi-Fi Only Mode vs Cloud Sync
-        Card(elevation = CardDefaults.cardElevation(2.dp)) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -2032,71 +2737,149 @@ private fun SettingsTab(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "Wi-Fi Only Mode",
-                            style = MaterialTheme.typography.titleMedium,
+                            "Family Pairing Code",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = settings.familyCode,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(
+                                        if (!wifiOnlyMode && isCloudAvailable) Color(0xFFE8F5E9)
+                                        else MaterialTheme.colorScheme.surfaceVariant
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = if (wifiOnlyMode) "Wi-Fi Only" else if (isCloudAvailable) "Cloud Active" else "Wi-Fi Sync",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (!wifiOnlyMode && isCloudAvailable) Color(0xFF2E7D32) else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onCopyCode,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Copy", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "🔒 Protect CRayAdmin App",
+                            style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = if (wifiOnlyMode) {
-                                "ON — Fast local Home Wi-Fi sync (Host IP: ${wifiIp.ifBlank { "Connect to Wi-Fi" }}). No internet or cloud account needed."
-                            } else {
-                                "OFF — Uses Cloud Sync URL for 4G/5G Mobile Data + Home Wi-Fi."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
+                            "Biometric, Device PIN/Password, or Parent PIN",
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Switch(
-                        checked = wifiOnlyMode,
-                        onCheckedChange = onToggleWifiOnlyMode
+                    Switch(checked = adminAppLockEnabled, onCheckedChange = onToggleAdminAppLock)
+                }
+            }
+        }
+
+        // Foldable GroupBox 1: Sync Mode (Wi-Fi Only vs Cloud Sync URL)
+        EditSectionGroupBox(
+            title = "🌐 Sync Mode",
+            subtitle = if (wifiOnlyMode) {
+                "Wi-Fi Only • Host IP: ${wifiIp.ifBlank { "Connect to Wi-Fi" }}"
+            } else if (isCloudAvailable) {
+                "Cloud Sync Active (4G/5G & Wi-Fi)"
+            } else {
+                "Home Wi-Fi (${wifiIp.ifBlank { "Ready" }}) • Tap to add Cloud URL"
+            },
+            expanded = expandedSection == "sync",
+            onToggleExpand = { toggleSection("sync") }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Wi-Fi Only Mode", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (wifiOnlyMode) "Fast local Wi-Fi (IP: ${wifiIp.ifBlank { "Not connected" }})"
+                        else "Cloud Sync URL + Home Wi-Fi",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                Switch(checked = wifiOnlyMode, onCheckedChange = onToggleWifiOnlyMode)
+            }
 
-                if (!wifiOnlyMode) {
+            if (!wifiOnlyMode) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     OutlinedTextField(
                         value = cloudUrl,
                         onValueChange = { cloudUrl = it.trim() },
-                        label = { Text("Cloud Sync URL (Firebase / Worker)") },
-                        placeholder = { Text("https://your-project-default-rtdb.firebaseio.com") },
+                        label = { Text("Cloud Sync URL", style = MaterialTheme.typography.labelSmall) },
+                        placeholder = { Text("https://...workers.dev") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.weight(1f)
                     )
                     Button(
                         onClick = { onSaveCloudUrl(cloudUrl) },
-                        modifier = Modifier.fillMaxWidth()
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(40.dp)
                     ) {
-                        Text("Save & Activate Cloud Sync")
+                        Text("Save", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                     }
                 }
             }
         }
 
-        Card(elevation = CardDefaults.cardElevation(2.dp)) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Parent Controls", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-
+        // Foldable GroupBox 2: Parent Controls (PIN, Face Check Interval, Strictness)
+        EditSectionGroupBox(
+            title = "🛡️ Parent Controls",
+            subtitle = "PIN: ${"•".repeat(pin.length.coerceAtLeast(4))} • Check: ${interval}s • Strictness: ${(threshold * 100).toInt()}%",
+            expanded = expandedSection == "controls",
+            onToggleExpand = { toggleSection("controls") }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 OutlinedTextField(
                     value = pin,
                     onValueChange = { pin = it.filter { c -> c.isDigit() }.take(6) },
-                    label = { Text("Parent Unlock PIN") },
+                    label = { Text("Parent Unlock PIN", style = MaterialTheme.typography.labelSmall) },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.weight(1f)
                 )
-
-                Text("Face Check Interval: ${interval}s")
-                Slider(
-                    value = interval.toFloat(),
-                    onValueChange = { interval = it.toInt() },
-                    valueRange = 5f..60f
-                )
-
-                Text("Face Recognition Strictness: ${(threshold * 100).toInt()}%")
-                Slider(
-                    value = threshold,
-                    onValueChange = { threshold = it },
-                    valueRange = 0.60f..0.90f
-                )
-
                 Button(
                     onClick = {
                         onSaveSettings(
@@ -2107,10 +2890,111 @@ private fun SettingsTab(
                             )
                         )
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.height(40.dp)
                 ) {
-                    Text("Save Settings")
+                    Text("Save", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                 }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Face Check: ${interval}s", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                    Slider(
+                        value = interval.toFloat(),
+                        onValueChange = { interval = it.toInt() },
+                        valueRange = 5f..60f,
+                        modifier = Modifier.height(28.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Strictness: ${(threshold * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                    Slider(
+                        value = threshold,
+                        onValueChange = { threshold = it },
+                        valueRange = 0.60f..0.90f,
+                        modifier = Modifier.height(28.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditSectionGroupBox(
+    title: String,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    subtitle: String? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    content: @Composable () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize()
+            .clip(RoundedCornerShape(12.dp))
+            .border(
+                width = 1.dp,
+                color = if (expanded) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                shape = RoundedCornerShape(12.dp)
+            )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    if (expanded) MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
+                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.50f)
+                )
+                .clickable(onClick = onToggleExpand)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!expanded && !subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (trailing != null) {
+                trailing()
+                Spacer(Modifier.width(4.dp))
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                contentDescription = if (expanded) "Collapse" else "Expand",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        if (expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                content()
             }
         }
     }
@@ -2121,11 +3005,13 @@ private fun EditChildDialog(
     initial: ChildProfile,
     isExisting: Boolean,
     onDismiss: () -> Unit,
-    onSave: (ChildProfile) -> Unit,
-    onDelete: (() -> Unit)?
+    onSave: (ChildProfile) -> Unit
 ) {
     val context = LocalContext.current
+    val dialogScope = rememberCoroutineScope()
     var name by remember { mutableStateOf(initial.name) }
+    var profilePhotoBase64 by remember { mutableStateOf(initial.profilePhotoBase64.orEmpty()) }
+    var profilePhotoChanged by remember { mutableStateOf(false) }
     var dailyLimit by remember { mutableIntStateOf(initial.dailyLimitMinutes) }
     var customScheduleEnabled by remember { mutableStateOf(initial.perDayLimitMinutes.isNotEmpty()) }
     var perDayLimits by remember { mutableStateOf(initial.perDayLimitMinutes) }
@@ -2147,6 +3033,7 @@ private fun EditChildDialog(
     var soundEnabled by remember { mutableStateOf(initial.soundEnabled) }
     var warningMinutes by remember { mutableIntStateOf(initial.warningMinutesBeforeLock) }
     var cameraCoverLock by remember { mutableStateOf(initial.cameraCoverLockEnabled) }
+    var autoBlockNewApps by remember { mutableStateOf(initial.autoBlockNewApps) }
     var breakEnabled by remember { mutableStateOf(initial.breakEnabled) }
     var breakAfterMinutes by remember { mutableIntStateOf(initial.breakAfterMinutes) }
     var breakDurationMinutes by remember { mutableIntStateOf(initial.breakDurationMinutes) }
@@ -2157,6 +3044,11 @@ private fun EditChildDialog(
     var sheetTitle by remember { mutableStateOf(initial.reviewSheet?.title ?: "Class Review Sheet") }
     var sheetAnswerKeyText by remember { mutableStateOf(initial.reviewSheet?.answerKey?.joinToString(", ") ?: "") }
     var sheetBase64 by remember { mutableStateOf(initial.reviewSheet?.pageImageBase64 ?: "") }
+    // Accordion state: all sections start folded for a clean overview; tap any section to open it
+    var expandedSection by remember { mutableStateOf<String?>(null) }
+    val toggleSection: (String) -> Unit = { key ->
+        expandedSection = if (expandedSection == key) null else key
+    }
 
     val pdfPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -2172,180 +3064,147 @@ private fun EditChildDialog(
         }
     }
 
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            dialogScope.launch {
+                val encoded = withContext(Dispatchers.IO) {
+                    ProfilePhotoHelper.encodeUriToBase64(context, uri)
+                }
+                if (encoded != null) {
+                    profilePhotoBase64 = encoded
+                    profilePhotoChanged = true
+                    Toast.makeText(context, "Profile photo selected!", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Could not load selected photo", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (isExisting) "Edit ${initial.name}" else "Add Child") },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.94f),
+        title = {
+            Text(
+                if (isExisting) "Edit ${initial.name}" else "Add Child",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Child Name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                // Single compact row: Avatar + Child Name + Change Photo + Remove Photo
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ChildProfileAvatar(
+                        name = name.ifBlank { initial.name },
+                        avatarColorHex = initial.avatarColorHex,
+                        profilePhotoBase64 = profilePhotoBase64,
+                        size = 44.dp,
+                        showCameraBadge = false,
+                        onClick = { photoPickerLauncher.launch("image/*") }
+                    )
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Child Name", style = MaterialTheme.typography.labelSmall) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Column(
+                        modifier = Modifier
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+                                RoundedCornerShape(10.dp)
+                            )
+                            .clickable { photoPickerLauncher.launch("image/*") }
+                            .padding(horizontal = 7.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            Icons.Default.PhotoCamera,
+                            contentDescription = "Change Photo",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (profilePhotoBase64.isNotBlank()) "Change" else "Photo",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1
+                        )
+                    }
+                    if (profilePhotoBase64.isNotBlank()) {
+                        Column(
+                            modifier = Modifier
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .border(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.error.copy(alpha = 0.5f),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable {
+                                    profilePhotoBase64 = ""
+                                    profilePhotoChanged = true
+                                }
+                                .padding(horizontal = 7.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = "Remove Photo",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Remove",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
 
+                // GroupBox 1: Daily Shared Limit
                 val limitLabel = if (dailyLimit >= 60) {
                     val h = dailyLimit / 60
                     val m = dailyLimit % 60
-                    if (m > 0) "$dailyLimit min (${h}h ${m}m)" else "$dailyLimit min (${h}h)"
-                } else "$dailyLimit min"
-                Text("Default Daily Shared Limit: $limitLabel", fontWeight = FontWeight.SemiBold)
-                Slider(
-                    value = dailyLimit.toFloat().coerceIn(15f, 360f),
-                    onValueChange = { dailyLimit = ((it.toInt() / 5) * 5).coerceIn(15, 360) },
-                    valueRange = 15f..360f
-                )
-
-                // Dynamic Per-Day Limits (Mon–Sun / Weekend Boost!)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    if (m > 0) "${h}h ${m}m" else "${h}h"
+                } else "${dailyLimit}m"
+                EditSectionGroupBox(
+                    title = "⏱️ Daily Shared Limit",
+                    subtitle = if (customScheduleEnabled) "$limitLabel default • Custom Mon–Sun ON" else "$limitLabel / day",
+                    expanded = expandedSection == "limit",
+                    onToggleExpand = { toggleSection("limit") }
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Dynamic Mon–Sun Limits", fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "Set different limits for weekdays & weekends",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = customScheduleEnabled,
-                        onCheckedChange = { enabled ->
-                            customScheduleEnabled = enabled
-                            if (enabled && perDayLimits.isEmpty()) {
-                                val wknd = (dailyLimit + 60).coerceAtMost(360)
-                                perDayLimits = mapOf(
-                                    "MON" to dailyLimit, "TUE" to dailyLimit, "WED" to dailyLimit,
-                                    "THU" to dailyLimit, "FRI" to dailyLimit,
-                                    "SAT" to wknd, "SUN" to wknd
-                                )
-                            }
-                        }
+                    Text(
+                        "Default Limit: $limitLabel ($dailyLimit min)",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
                     )
-                }
-
-                if (customScheduleEnabled) {
-                    val dayEntries = remember {
-                        listOf(
-                            "MON" to "Mon", "TUE" to "Tue", "WED" to "Wed",
-                            "THU" to "Thu", "FRI" to "Fri", "SAT" to "Sat", "SUN" to "Sun"
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                perDayLimits = mapOf(
-                                    "MON" to 60, "TUE" to 60, "WED" to 60, "THU" to 60, "FRI" to 60,
-                                    "SAT" to 120, "SUN" to 120
-                                )
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Wkdy 1h / Wknd 2h", style = MaterialTheme.typography.labelSmall) }
-                        OutlinedButton(
-                            onClick = {
-                                perDayLimits = mapOf(
-                                    "MON" to 60, "TUE" to 60, "WED" to 60, "THU" to 60, "FRI" to 60,
-                                    "SAT" to 180, "SUN" to 180
-                                )
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Wkdy 1h / Wknd 3h", style = MaterialTheme.typography.labelSmall) }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        dayEntries.forEach { (key, label) ->
-                            val mins = perDayLimits[key] ?: dailyLimit
-                            val isSelected = selectedDayKey == key
-                            val isWeekend = key == "SAT" || key == "SUN"
-                            Column(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(
-                                        when {
-                                            isSelected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                                            isWeekend -> Color(0xFFFFF3E0)
-                                            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                                        }
-                                    )
-                                    .border(
-                                        width = if (isSelected) 2.dp else 1.dp,
-                                        color = if (isSelected) MaterialTheme.colorScheme.primary else Color.LightGray,
-                                        shape = RoundedCornerShape(10.dp)
-                                    )
-                                    .clickable { selectedDayKey = key }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Text(
-                                    label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isWeekend) Color(0xFFE65100) else MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    if (mins >= 60 && mins % 60 == 0) "${mins / 60}h" else "${mins}m",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                    }
-
-                    val selMins = (perDayLimits[selectedDayKey] ?: dailyLimit).coerceIn(15, 360)
-                    val selDayName = dayEntries.firstOrNull { it.first == selectedDayKey }?.second ?: selectedDayKey
-                    val selLabel = if (selMins >= 60) {
-                        val h = selMins / 60
-                        val m = selMins % 60
-                        if (m > 0) "$selMins min (${h}h ${m}m)" else "$selMins min (${h}h)"
-                    } else "$selMins min"
-                    Text("$selDayName Limit: $selLabel", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                     Slider(
-                        value = selMins.toFloat(),
-                        onValueChange = {
-                            val snapped = ((it.toInt() / 5) * 5).coerceIn(15, 360)
-                            perDayLimits = perDayLimits + (selectedDayKey to snapped)
-                        },
-                        valueRange = 15f..360f
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Bedtime Lock ($bedtimeStart:00 – $bedtimeEnd:00)")
-                    Switch(checked = bedtimeEnabled, onCheckedChange = { bedtimeEnabled = it })
-                }
-
-                if (bedtimeEnabled) {
-                    Text("Bedtime starts at ${bedtimeStart}:00")
-                    Slider(
-                        value = bedtimeStart.toFloat(),
-                        onValueChange = { bedtimeStart = it.toInt() },
-                        valueRange = 18f..23f
-                    )
-                    Text("Morning unlock at ${bedtimeEnd}:00")
-                    Slider(
-                        value = bedtimeEnd.toFloat(),
-                        onValueChange = { bedtimeEnd = it.toInt() },
-                        valueRange = 5f..10f
+                        value = dailyLimit.toFloat().coerceIn(15f, 360f),
+                        onValueChange = { dailyLimit = ((it.toInt() / 5) * 5).coerceIn(15, 360) },
+                        valueRange = 15f..360f,
+                        modifier = Modifier.height(30.dp)
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2353,376 +3212,621 @@ private fun EditChildDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("🌙 Weekend Bedtime (Fri/Sat Night)", fontWeight = FontWeight.SemiBold)
+                            Text("Dynamic Mon–Sun Limits", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                             Text(
-                                "Later bedtime on Fri/Sat nights (${weekendBedtimeStart}:00 – ${weekendBedtimeEnd}:00)",
+                                "Different limits for weekdays & weekends",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Switch(checked = weekendBedtimeEnabled, onCheckedChange = { weekendBedtimeEnabled = it })
-                    }
-                    if (weekendBedtimeEnabled) {
-                        Text("Fri/Sat bedtime starts at ${weekendBedtimeStart}:00", style = MaterialTheme.typography.bodySmall)
-                        Slider(
-                            value = weekendBedtimeStart.toFloat(),
-                            onValueChange = { weekendBedtimeStart = it.toInt().coerceIn(19, 23) },
-                            valueRange = 19f..23f
-                        )
-                        Text("Sat/Sun wake-up unlocks at ${weekendBedtimeEnd}:00", style = MaterialTheme.typography.bodySmall)
-                        Slider(
-                            value = weekendBedtimeEnd.toFloat(),
-                            onValueChange = { weekendBedtimeEnd = it.toInt().coerceIn(5, 11) },
-                            valueRange = 5f..11f
-                        )
-                    }
-                }
-
-                // Star / Chore Reward value
-                Text("⭐ Star Reward Value: +$minutesPerStar min per star", fontWeight = FontWeight.SemiBold)
-                Slider(
-                    value = minutesPerStar.toFloat().coerceIn(5f, 30f),
-                    onValueChange = { minutesPerStar = ((it.toInt() / 5) * 5).coerceIn(5, 30) },
-                    valueRange = 5f..30f
-                )
-
-                // Allowed Time Windows (e.g. 7 AM – 10 AM, 12 PM – 5 PM)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Allowed Time Windows", fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "Only allow tablet use during specific hours (auto-unlocks when window opens)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = allowedWindowsEnabled,
-                        onCheckedChange = { enabled ->
-                            allowedWindowsEnabled = enabled
-                            if (enabled && allowedWindows.isEmpty()) {
-                                allowedWindows = listOf(
-                                    AllowedTimeWindow(7, 0, 10, 0),
-                                    AllowedTimeWindow(12, 0, 17, 0)
-                                )
+                        Switch(
+                            checked = customScheduleEnabled,
+                            onCheckedChange = { enabled ->
+                                customScheduleEnabled = enabled
+                                if (enabled && perDayLimits.isEmpty()) {
+                                    val wknd = (dailyLimit + 60).coerceAtMost(360)
+                                    perDayLimits = mapOf(
+                                        "MON" to dailyLimit, "TUE" to dailyLimit, "WED" to dailyLimit,
+                                        "THU" to dailyLimit, "FRI" to dailyLimit,
+                                        "SAT" to wknd, "SUN" to wknd
+                                    )
+                                }
                             }
-                        }
-                    )
-                }
+                        )
+                    }
 
-                if (allowedWindowsEnabled) {
-                    allowedWindows.forEachIndexed { idx, win ->
+                    if (customScheduleEnabled) {
+                        val dayEntries = remember {
+                            listOf(
+                                "MON" to "Mon", "TUE" to "Tue", "WED" to "Wed",
+                                "THU" to "Thu", "FRI" to "Fri", "SAT" to "Sat", "SUN" to "Sun"
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    perDayLimits = mapOf(
+                                        "MON" to 60, "TUE" to 60, "WED" to 60, "THU" to 60, "FRI" to 60,
+                                        "SAT" to 120, "SUN" to 120
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(32.dp)
+                            ) { Text("Wkdy 1h / Wknd 2h", style = MaterialTheme.typography.labelSmall) }
+                            OutlinedButton(
+                                onClick = {
+                                    perDayLimits = mapOf(
+                                        "MON" to 60, "TUE" to 60, "WED" to 60, "THU" to 60, "FRI" to 60,
+                                        "SAT" to 180, "SUN" to 180
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(32.dp)
+                            ) { Text("Wkdy 1h / Wknd 3h", style = MaterialTheme.typography.labelSmall) }
+                        }
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Color(0xFFE3F2FD))
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            dayEntries.forEach { (key, label) ->
+                                val mins = perDayLimits[key] ?: dailyLimit
+                                val isSelected = selectedDayKey == key
+                                val isWeekend = key == "SAT" || key == "SUN"
+                                Column(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(
+                                            when {
+                                                isSelected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                                isWeekend -> Color(0xFFFFF3E0)
+                                                else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                            }
+                                        )
+                                        .border(
+                                            width = if (isSelected) 2.dp else 1.dp,
+                                            color = if (isSelected) MaterialTheme.colorScheme.primary else Color.LightGray,
+                                            shape = RoundedCornerShape(8.dp)
+                                        )
+                                        .clickable { selectedDayKey = key }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isWeekend) Color(0xFFE65100) else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        if (mins >= 60 && mins % 60 == 0) "${mins / 60}h" else "${mins}m",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+
+                        val selMins = (perDayLimits[selectedDayKey] ?: dailyLimit).coerceIn(15, 360)
+                        val selDayName = dayEntries.firstOrNull { it.first == selectedDayKey }?.second ?: selectedDayKey
+                        val selLabel = if (selMins >= 60) {
+                            val h = selMins / 60
+                            val m = selMins % 60
+                            if (m > 0) "${h}h ${m}m" else "${h}h"
+                        } else "${selMins}m"
+                        Text("$selDayName Limit: $selLabel", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        Slider(
+                            value = selMins.toFloat(),
+                            onValueChange = {
+                                val snapped = ((it.toInt() / 5) * 5).coerceIn(15, 360)
+                                perDayLimits = perDayLimits + (selectedDayKey to snapped)
+                            },
+                            valueRange = 15f..360f,
+                            modifier = Modifier.height(30.dp)
+                        )
+                    }
+                }
+
+                // GroupBox 2: Bedtime Lock
+                EditSectionGroupBox(
+                    title = "🌙 Bedtime Lock",
+                    subtitle = if (bedtimeEnabled) {
+                        val wk = if (weekendBedtimeEnabled) " • Wknd $weekendBedtimeStart:00–$weekendBedtimeEnd:00" else ""
+                        "$bedtimeStart:00 – $bedtimeEnd:00$wk"
+                    } else "Off",
+                    expanded = expandedSection == "bedtime",
+                    onToggleExpand = { toggleSection("bedtime") },
+                    trailing = {
+                        Switch(
+                            checked = bedtimeEnabled,
+                            onCheckedChange = { enabled ->
+                                bedtimeEnabled = enabled
+                                if (enabled) expandedSection = "bedtime"
+                                else if (expandedSection == "bedtime") expandedSection = null
+                            }
+                        )
+                    }
+                ) {
+                    if (bedtimeEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Starts: $bedtimeStart:00", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                                Slider(
+                                    value = bedtimeStart.toFloat(),
+                                    onValueChange = { bedtimeStart = it.toInt() },
+                                    valueRange = 18f..23f,
+                                    modifier = Modifier.height(28.dp)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Unlocks: $bedtimeEnd:00", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                                Slider(
+                                    value = bedtimeEnd.toFloat(),
+                                    onValueChange = { bedtimeEnd = it.toInt() },
+                                    valueRange = 5f..10f,
+                                    modifier = Modifier.height(28.dp)
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                "🕒 ${win.formatted()}",
+                                "Weekend (Fri/Sat): ${weekendBedtimeStart}:00 – ${weekendBedtimeEnd}:00",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFF0D47A1)
-                            )
-                            TextButton(
-                                onClick = {
-                                    allowedWindows = allowedWindows.filterIndexed { i, _ -> i != idx }
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                            ) {
-                                Text("✕", color = Color(0xFFD32F2F), fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-
-                    Text(
-                        "Add Window: ${AllowedTimeWindow.format12h(newWinStartHour)} – ${AllowedTimeWindow.format12h(newWinEndHour)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("From", style = MaterialTheme.typography.labelSmall)
-                            Slider(
-                                value = newWinStartHour.toFloat(),
-                                onValueChange = {
-                                    newWinStartHour = it.toInt().coerceIn(5, 22)
-                                    if (newWinEndHour <= newWinStartHour) {
-                                        newWinEndHour = (newWinStartHour + 1).coerceAtMost(23)
-                                    }
-                                },
-                                valueRange = 5f..22f
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("To", style = MaterialTheme.typography.labelSmall)
-                            Slider(
-                                value = newWinEndHour.toFloat(),
-                                onValueChange = {
-                                    newWinEndHour = it.toInt().coerceIn(6, 23)
-                                    if (newWinStartHour >= newWinEndHour) {
-                                        newWinStartHour = (newWinEndHour - 1).coerceAtLeast(5)
-                                    }
-                                },
-                                valueRange = 6f..23f
-                            )
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            val candidate = AllowedTimeWindow(newWinStartHour, 0, newWinEndHour, 0)
-                            if (allowedWindows.none { it == candidate }) {
-                                allowedWindows = (allowedWindows + candidate).sortedBy { it.startHour * 60 + it.startMinute }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("+ Add ${AllowedTimeWindow.format12h(newWinStartHour)} – ${AllowedTimeWindow.format12h(newWinEndHour)}")
-                    }
-                }
-
-                Text("Mocking Face Style: ${mockingStyle.displayName}", fontWeight = FontWeight.SemiBold)
-                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    MockingFaceCanvas(style = mockingStyle, size = 128.dp)
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    MockingStyle.entries.forEach { style ->
-                        val selected = style == mockingStyle
-                        Column(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(
-                                    if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                                    else Color.Transparent
-                                )
-                                .border(
-                                    width = if (selected) 2.dp else 1.dp,
-                                    color = if (selected) MaterialTheme.colorScheme.primary else Color.LightGray,
-                                    shape = RoundedCornerShape(10.dp)
-                                )
-                                .clickable { mockingStyle = style }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(style.emoji, style = MaterialTheme.typography.titleLarge)
-                            Text(
-                                style.displayName.substringBefore(" "),
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-
-                Text("Lock Screen Wallpaper: ${lockWallpaper.displayName}", fontWeight = FontWeight.SemiBold)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    LockWallpaper.entries.forEach { wp ->
-                        val selected = wp == lockWallpaper
-                        Column(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color(wp.previewColorHex))
-                                .border(
-                                    width = if (selected) 3.dp else 1.dp,
-                                    color = if (selected) MaterialTheme.colorScheme.primary else Color.Gray,
-                                    shape = RoundedCornerShape(10.dp)
-                                )
-                                .clickable { lockWallpaper = wp }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(wp.emoji, style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                wp.displayName.substringBefore(" "),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (wp == LockWallpaper.NIGHT_GALAXY) Color.White else Color(0xFF212121),
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-
-                OutlinedTextField(
-                    value = mockingMessage,
-                    onValueChange = { mockingMessage = it },
-                    label = { Text("Mocking Message on Lock Screen") },
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Funny Taunt Sound")
-                        IconButton(onClick = { MockingSoundPlayer.playFunnyTaunt(mockingStyle) }) {
-                            Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "Preview Sound")
-                        }
-                    }
-                    Switch(checked = soundEnabled, onCheckedChange = { soundEnabled = it })
-                }
-
-                Text("Countdown Warning: $warningMinutes min before lock", fontWeight = FontWeight.SemiBold)
-                Slider(
-                    value = warningMinutes.toFloat(),
-                    onValueChange = { warningMinutes = (it.toInt() / 5) * 5 },
-                    valueRange = 5f..30f
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Lock if Camera Covered")
-                    Switch(checked = cameraCoverLock, onCheckedChange = { cameraCoverLock = it })
-                }
-
-                // Healthy Short Break Settings
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Healthy Short Break", fontWeight = FontWeight.Bold)
-                    Switch(checked = breakEnabled, onCheckedChange = { breakEnabled = it })
-                }
-                if (breakEnabled) {
-                    Text("Take break after: $breakAfterMinutes min of use", fontWeight = FontWeight.SemiBold)
-                    Slider(
-                        value = breakAfterMinutes.toFloat(),
-                        onValueChange = { breakAfterMinutes = ((it.toInt() / 5) * 5).coerceIn(15, 120) },
-                        valueRange = 15f..120f
-                    )
-                    Text("Break duration: $breakDurationMinutes min (5–30m)", fontWeight = FontWeight.SemiBold)
-                    Slider(
-                        value = breakDurationMinutes.toFloat(),
-                        onValueChange = { breakDurationMinutes = it.toInt().coerceIn(5, 30) },
-                        valueRange = 5f..30f
-                    )
-                    OutlinedTextField(
-                        value = breakMessage,
-                        onValueChange = { breakMessage = it },
-                        label = { Text("Break Message") },
-                        minLines = 2,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    val breakPresets = listOf(
-                        "Exercise 5 min before continuing! 🤸",
-                        "Drink a glass of water & rest your eyes! 💧👀",
-                        "Stretch your legs & look outside! 🌳"
-                    )
-                    breakPresets.forEach { preset ->
-                        OutlinedButton(
-                            onClick = { breakMessage = preset },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(preset, style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
-
-                // Reward Settings (1x/day bonus on Time's Up: Math Quiz OR PDF Class Review Sheet!)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("🧮 Time's Up Reward (1x/day)", fontWeight = FontWeight.Bold)
-                    Switch(checked = mathRewardEnabled, onCheckedChange = { mathRewardEnabled = it })
-                }
-                if (mathRewardEnabled) {
-                    Text(
-                        "Correct answer bonus: +$mathRewardMinutes min (5–30m)",
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Slider(
-                        value = mathRewardMinutes.toFloat(),
-                        onValueChange = { mathRewardMinutes = it.toInt().coerceIn(5, 30) },
-                        valueRange = 5f..30f
-                    )
-
-                    Text("Reward Type:", fontWeight = FontWeight.SemiBold)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        RewardMode.entries.forEach { mode ->
-                            val selected = mode == rewardMode
-                            OutlinedButton(
-                                onClick = { rewardMode = mode },
                                 modifier = Modifier.weight(1f)
+                            )
+                            Switch(checked = weekendBedtimeEnabled, onCheckedChange = { weekendBedtimeEnabled = it })
+                        }
+                        if (weekendBedtimeEnabled) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Fri/Sat: ${weekendBedtimeStart}:00", style = MaterialTheme.typography.labelSmall)
+                                    Slider(
+                                        value = weekendBedtimeStart.toFloat(),
+                                        onValueChange = { weekendBedtimeStart = it.toInt().coerceIn(19, 23) },
+                                        valueRange = 19f..23f,
+                                        modifier = Modifier.height(28.dp)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Sat/Sun: ${weekendBedtimeEnd}:00", style = MaterialTheme.typography.labelSmall)
+                                    Slider(
+                                        value = weekendBedtimeEnd.toFloat(),
+                                        onValueChange = { weekendBedtimeEnd = it.toInt().coerceIn(5, 11) },
+                                        valueRange = 5f..11f,
+                                        modifier = Modifier.height(28.dp)
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            "Enable to auto-lock at night and unlock in the morning.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // GroupBox 3: Allowed Time Windows
+                EditSectionGroupBox(
+                    title = "🕒 Allowed Time Windows",
+                    subtitle = if (allowedWindowsEnabled) {
+                        if (allowedWindows.isEmpty()) "On • No windows added"
+                        else allowedWindows.joinToString(", ") { it.formatted() }
+                    } else "Off",
+                    expanded = expandedSection == "windows",
+                    onToggleExpand = { toggleSection("windows") },
+                    trailing = {
+                        Switch(
+                            checked = allowedWindowsEnabled,
+                            onCheckedChange = { enabled ->
+                                allowedWindowsEnabled = enabled
+                                if (enabled && allowedWindows.isEmpty()) {
+                                    allowedWindows = listOf(
+                                        AllowedTimeWindow(7, 0, 10, 0),
+                                        AllowedTimeWindow(12, 0, 17, 0)
+                                    )
+                                }
+                                if (enabled) expandedSection = "windows"
+                                else if (expandedSection == "windows") expandedSection = null
+                            }
+                        )
+                    }
+                ) {
+                    if (allowedWindowsEnabled) {
+                        allowedWindows.forEachIndexed { idx, win ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xFFE3F2FD))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    when (mode) {
-                                        RewardMode.MATH_QUIZ -> if (selected) "✓ Math" else "Math"
-                                        RewardMode.REVIEW_SHEET -> if (selected) "✓ PDF" else "PDF"
-                                        RewardMode.BOTH -> if (selected) "✓ Both" else "Both"
+                                    "🕒 ${win.formatted()}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF0D47A1)
+                                )
+                                TextButton(
+                                    onClick = {
+                                        allowedWindows = allowedWindows.filterIndexed { i, _ -> i != idx }
                                     },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Text("✕", color = Color(0xFFD32F2F), fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("From: ${AllowedTimeWindow.format12h(newWinStartHour)}", style = MaterialTheme.typography.labelSmall)
+                                Slider(
+                                    value = newWinStartHour.toFloat(),
+                                    onValueChange = {
+                                        newWinStartHour = it.toInt().coerceIn(5, 22)
+                                        if (newWinEndHour <= newWinStartHour) {
+                                            newWinEndHour = (newWinStartHour + 1).coerceAtMost(23)
+                                        }
+                                    },
+                                    valueRange = 5f..22f,
+                                    modifier = Modifier.height(28.dp)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("To: ${AllowedTimeWindow.format12h(newWinEndHour)}", style = MaterialTheme.typography.labelSmall)
+                                Slider(
+                                    value = newWinEndHour.toFloat(),
+                                    onValueChange = {
+                                        newWinEndHour = it.toInt().coerceIn(6, 23)
+                                        if (newWinStartHour >= newWinEndHour) {
+                                            newWinStartHour = (newWinEndHour - 1).coerceAtLeast(5)
+                                        }
+                                    },
+                                    valueRange = 6f..23f,
+                                    modifier = Modifier.height(28.dp)
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val candidate = AllowedTimeWindow(newWinStartHour, 0, newWinEndHour, 0)
+                                if (allowedWindows.none { it == candidate }) {
+                                    allowedWindows = (allowedWindows + candidate).sortedBy { it.startHour * 60 + it.startMinute }
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.fillMaxWidth().height(34.dp)
+                        ) {
+                            Text(
+                                "+ Add ${AllowedTimeWindow.format12h(newWinStartHour)} – ${AllowedTimeWindow.format12h(newWinEndHour)}",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    } else {
+                        Text(
+                            "Only allow tablet use during specific daily hours.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // GroupBox 4: Lock Screen & Alerts
+                EditSectionGroupBox(
+                    title = "🎭 Lock Screen & Alerts",
+                    subtitle = "${mockingStyle.emoji} ${mockingStyle.displayName} • ${lockWallpaper.displayName} • Warn ${warningMinutes}m",
+                    expanded = expandedSection == "lockscreen",
+                    onToggleExpand = { toggleSection("lockscreen") }
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        MockingFaceCanvas(style = mockingStyle, size = 68.dp)
+                        OutlinedTextField(
+                            value = mockingMessage,
+                            onValueChange = { mockingMessage = it },
+                            label = { Text("Lock Screen Message", style = MaterialTheme.typography.labelSmall) },
+                            maxLines = 2,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Text("Style: ${mockingStyle.displayName}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        MockingStyle.entries.forEach { style ->
+                            val selected = style == mockingStyle
+                            Column(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                        else Color.Transparent
+                                    )
+                                    .border(
+                                        width = if (selected) 2.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else Color.LightGray,
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable { mockingStyle = style }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(style.emoji, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    style.displayName.substringBefore(" "),
+                                    fontSize = 10.sp,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    Text("Wallpaper: ${lockWallpaper.displayName}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        LockWallpaper.entries.forEach { wp ->
+                            val selected = wp == lockWallpaper
+                            Column(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(wp.previewColorHex))
+                                    .border(
+                                        width = if (selected) 2.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else Color.Gray,
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable { lockWallpaper = wp }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(wp.emoji, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    wp.displayName.substringBefore(" "),
+                                    fontSize = 10.sp,
+                                    color = if (wp == LockWallpaper.NIGHT_GALAXY) Color.White else Color(0xFF212121),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    Text("Countdown Warning: $warningMinutes min before lock", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                    Slider(
+                        value = warningMinutes.toFloat(),
+                        onValueChange = { warningMinutes = (it.toInt() / 5) * 5 },
+                        valueRange = 5f..30f,
+                        modifier = Modifier.height(28.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Taunt Sound", style = MaterialTheme.typography.bodySmall)
+                            IconButton(
+                                onClick = { MockingSoundPlayer.playFunnyTaunt(mockingStyle) },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "Preview Sound", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        Switch(checked = soundEnabled, onCheckedChange = { soundEnabled = it })
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Lock if Camera Covered", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = cameraCoverLock, onCheckedChange = { cameraCoverLock = it })
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Auto-Block Newly Installed Apps", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = autoBlockNewApps, onCheckedChange = { autoBlockNewApps = it })
+                    }
+                }
+
+                // GroupBox 5: Healthy Short Break
+                EditSectionGroupBox(
+                    title = "💧 Healthy Short Break",
+                    subtitle = if (breakEnabled) "Every ${breakAfterMinutes}m • Break ${breakDurationMinutes}m" else "Off",
+                    expanded = expandedSection == "break",
+                    onToggleExpand = { toggleSection("break") },
+                    trailing = {
+                        Switch(
+                            checked = breakEnabled,
+                            onCheckedChange = { enabled ->
+                                breakEnabled = enabled
+                                if (enabled) expandedSection = "break"
+                                else if (expandedSection == "break") expandedSection = null
+                            }
+                        )
+                    }
+                ) {
+                    if (breakEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("After: ${breakAfterMinutes}m", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                                Slider(
+                                    value = breakAfterMinutes.toFloat(),
+                                    onValueChange = { breakAfterMinutes = ((it.toInt() / 5) * 5).coerceIn(15, 120) },
+                                    valueRange = 15f..120f,
+                                    modifier = Modifier.height(28.dp)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Duration: ${breakDurationMinutes}m", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                                Slider(
+                                    value = breakDurationMinutes.toFloat(),
+                                    onValueChange = { breakDurationMinutes = it.toInt().coerceIn(5, 30) },
+                                    valueRange = 5f..30f,
+                                    modifier = Modifier.height(28.dp)
+                                )
+                            }
+                        }
+                        OutlinedTextField(
+                            value = breakMessage,
+                            onValueChange = { breakMessage = it },
+                            label = { Text("Break Message", style = MaterialTheme.typography.labelSmall) },
+                            maxLines = 2,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        val breakPresets = listOf(
+                            "🤸 Exercise 5m" to "Exercise 5 min before continuing! 🤸",
+                            "💧 Drink Water" to "Drink a glass of water & rest your eyes! 💧👀",
+                            "🌳 Stretch" to "Stretch your legs & look outside! 🌳"
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            breakPresets.forEach { (chipLabel, presetText) ->
+                                OutlinedButton(
+                                    onClick = { breakMessage = presetText },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Text(chipLabel, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            "Encourage water & eye breaks during long sessions.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // GroupBox 6: Stars & Time's Up Rewards
+                EditSectionGroupBox(
+                    title = "⭐ Stars & Time's Up Rewards",
+                    subtitle = "+${minutesPerStar}m/★ • Reward: ${if (mathRewardEnabled) "+${mathRewardMinutes}m (${rewardMode.displayName})" else "Off"}",
+                    expanded = expandedSection == "rewards",
+                    onToggleExpand = { toggleSection("rewards") }
+                ) {
+                    Text("Star Reward Value: +$minutesPerStar min / star", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                    Slider(
+                        value = minutesPerStar.toFloat().coerceIn(5f, 30f),
+                        onValueChange = { minutesPerStar = ((it.toInt() / 5) * 5).coerceIn(5, 30) },
+                        valueRange = 5f..30f,
+                        modifier = Modifier.height(28.dp)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("🧮 Time's Up Reward (1x/day)", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        Switch(checked = mathRewardEnabled, onCheckedChange = { mathRewardEnabled = it })
+                    }
+                    if (mathRewardEnabled) {
+                        Text("Correct answer bonus: +$mathRewardMinutes min", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                        Slider(
+                            value = mathRewardMinutes.toFloat(),
+                            onValueChange = { mathRewardMinutes = it.toInt().coerceIn(5, 30) },
+                            valueRange = 5f..30f,
+                            modifier = Modifier.height(28.dp)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            RewardMode.entries.forEach { mode ->
+                                val selected = mode == rewardMode
+                                OutlinedButton(
+                                    onClick = { rewardMode = mode },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(32.dp)
+                                ) {
+                                    Text(
+                                        when (mode) {
+                                            RewardMode.MATH_QUIZ -> if (selected) "✓ Math" else "Math"
+                                            RewardMode.REVIEW_SHEET -> if (selected) "✓ PDF" else "PDF"
+                                            RewardMode.BOTH -> if (selected) "✓ Both" else "Both"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            }
+                        }
+                        if (rewardMode == RewardMode.REVIEW_SHEET || rewardMode == RewardMode.BOTH) {
+                            OutlinedTextField(
+                                value = sheetTitle,
+                                onValueChange = { sheetTitle = it },
+                                label = { Text("Class Review Sheet Title", style = MaterialTheme.typography.labelSmall) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                onClick = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.fillMaxWidth().height(36.dp)
+                            ) {
+                                Text(
+                                    if (sheetBase64.isNotBlank()) "📄 PDF Loaded ✓ (Tap to Change)"
+                                    else "📄 Pick Class Review Sheet (PDF)",
                                     style = MaterialTheme.typography.labelSmall
                                 )
                             }
-                        }
-                    }
-
-                    if (rewardMode == RewardMode.REVIEW_SHEET || rewardMode == RewardMode.BOTH) {
-                        OutlinedTextField(
-                            value = sheetTitle,
-                            onValueChange = { sheetTitle = it },
-                            label = { Text("Class Review Sheet Title") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Button(
-                            onClick = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                if (sheetBase64.isNotBlank()) "📄 PDF Loaded ✓ (Tap to Change)"
-                                else "📄 Pick Class Review Sheet (PDF)"
+                            OutlinedTextField(
+                                value = sheetAnswerKeyText,
+                                onValueChange = { sheetAnswerKeyText = it },
+                                label = { Text("Answer Key (comma/newline; / for synonyms)", style = MaterialTheme.typography.labelSmall) },
+                                placeholder = { Text("e.g. happy/glad, photosynthesis") },
+                                minLines = 2,
+                                maxLines = 3,
+                                modifier = Modifier.fillMaxWidth()
                             )
                         }
-                        OutlinedTextField(
-                            value = sheetAnswerKeyText,
-                            onValueChange = { sheetAnswerKeyText = it },
-                            label = { Text("Answer Key (comma or newline separated; use / for synonyms)") },
-                            placeholder = { Text("e.g. happy/glad, photosynthesis, sun gives light and heat") },
-                            minLines = 2,
-                            maxLines = 4,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
-
-                if (onDelete != null) {
-                    TextButton(
-                        onClick = onDelete,
-                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                    ) {
-                        Icon(Icons.Default.Delete, contentDescription = null)
-                        Spacer(Modifier.width(4.dp))
-                        Text("Delete Child Profile")
                     }
                 }
             }
@@ -2734,6 +3838,8 @@ private fun EditChildDialog(
                         onSave(
                             initial.copy(
                                 name = name.trim(),
+                                profilePhotoBase64 = profilePhotoBase64,
+                                profilePhotoUpdatedAtMs = if (profilePhotoChanged) System.currentTimeMillis() else initial.profilePhotoUpdatedAtMs,
                                 dailyLimitMinutes = dailyLimit.coerceIn(15, 360),
                                 perDayLimitMinutes = if (customScheduleEnabled) perDayLimits else emptyMap(),
                                 bedtimeEnabled = bedtimeEnabled,
@@ -2751,6 +3857,7 @@ private fun EditChildDialog(
                                 soundEnabled = soundEnabled,
                                 warningMinutesBeforeLock = warningMinutes.coerceIn(5, 30),
                                 cameraCoverLockEnabled = cameraCoverLock,
+                                autoBlockNewApps = autoBlockNewApps,
                                 breakEnabled = breakEnabled,
                                 breakAfterMinutes = breakAfterMinutes.coerceIn(15, 120),
                                 breakDurationMinutes = breakDurationMinutes.coerceIn(5, 30),
@@ -2812,6 +3919,120 @@ private val POPULAR_APP_PRESETS = listOf(
 )
 
 @Composable
+private fun CompactAppRuleRow(
+    app: InstalledAppInfo,
+    isBlocked: Boolean,
+    isAllowed: Boolean,
+    limitMin: Int?,
+    onToggleBlock: () -> Unit,
+    onCycleLimit: () -> Unit,
+    onToggleAllowed: () -> Unit
+) {
+    val bgColor = when {
+        isBlocked -> Color(0xFFFFEBEE)
+        limitMin != null -> Color(0xFFFFF8E1)
+        isAllowed -> Color(0xFFE8F5E9)
+        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(bgColor)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = app.appName,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = when {
+                    isBlocked -> Color(0xFFC62828)
+                    isAllowed -> Color(0xFF2E7D32)
+                    else -> MaterialTheme.colorScheme.onSurface
+                }
+            )
+            Text(
+                text = app.packageName,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        // Compact 1-row rule chips: Block | Limit | Free
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (isBlocked) Color(0xFFC62828) else Color.Transparent)
+                .border(
+                    1.dp,
+                    if (isBlocked) Color(0xFFC62828) else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                    RoundedCornerShape(6.dp)
+                )
+                .clickable(onClick = onToggleBlock)
+                .padding(horizontal = 6.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = if (isBlocked) "Blocked" else "Block",
+                fontSize = 10.sp,
+                fontWeight = if (isBlocked) FontWeight.Bold else FontWeight.Medium,
+                color = if (isBlocked) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (limitMin != null) Color(0xFFE65100) else Color.Transparent)
+                .border(
+                    1.dp,
+                    if (limitMin != null) Color(0xFFE65100) else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                    RoundedCornerShape(6.dp)
+                )
+                .clickable(onClick = onCycleLimit)
+                .padding(horizontal = 6.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = if (limitMin != null) "${limitMin}m" else "Limit",
+                fontSize = 10.sp,
+                fontWeight = if (limitMin != null) FontWeight.Bold else FontWeight.Medium,
+                color = if (limitMin != null) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (isAllowed) Color(0xFF2E7D32) else Color.Transparent)
+                .border(
+                    1.dp,
+                    if (isAllowed) Color(0xFF2E7D32) else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                    RoundedCornerShape(6.dp)
+                )
+                .clickable(onClick = onToggleAllowed)
+                .padding(horizontal = 6.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = if (isAllowed) "Free ✓" else "Free",
+                fontSize = 10.sp,
+                fontWeight = if (isAllowed) FontWeight.Bold else FontWeight.Medium,
+                color = if (isAllowed) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
 private fun BlockedAppsDialog(
     child: ChildProfile,
     installedAppsFromDevices: List<InstalledAppInfo>,
@@ -2824,6 +4045,15 @@ private fun BlockedAppsDialog(
     var searchQuery by remember { mutableStateOf("") }
     var customPkgInput by remember { mutableStateOf("") }
 
+    val hasInitialRules = remember {
+        child.blockedPackages.isNotEmpty() || child.perAppLimitsMinutes.isNotEmpty() || child.allowedPackages.isNotEmpty()
+    }
+    var customApkExpanded by remember { mutableStateOf(false) }
+    var blockedExpanded by remember { mutableStateOf(true) }
+    var limitedExpanded by remember { mutableStateOf(true) }
+    var allowedExpanded by remember { mutableStateOf(true) }
+    var otherExpanded by remember { mutableStateOf(!hasInitialRules) }
+
     val limitSteps = remember { listOf(15, 20, 30, 45, 60) }
 
     val allKnownApps = remember(installedAppsFromDevices, blockedSet, allowedSet, limitsMap) {
@@ -2835,15 +4065,10 @@ private fun BlockedAppsDialog(
         (blockedSet + allowedSet + limitsMap.keys).forEach { pkg ->
             if (!map.containsKey(pkg)) map[pkg] = InstalledAppInfo(pkg, pkg.substringAfterLast('.'))
         }
-        map.values.sortedWith(
-            compareByDescending<InstalledAppInfo> {
-                blockedSet.contains(it.packageName) ||
-                    limitsMap.containsKey(it.packageName) ||
-                    allowedSet.contains(it.packageName)
-            }.thenBy { it.appName.lowercase() }
-        )
+        map.values.sortedBy { it.appName.lowercase() }
     }
 
+    val isSearching = searchQuery.isNotBlank()
     val filteredApps = remember(allKnownApps, searchQuery) {
         val q = searchQuery.trim().lowercase()
         if (q.isBlank()) allKnownApps
@@ -2852,13 +4077,77 @@ private fun BlockedAppsDialog(
         }
     }
 
+    val blockedApps = remember(filteredApps, blockedSet) {
+        filteredApps.filter { blockedSet.contains(it.packageName) }
+    }
+    val limitedApps = remember(filteredApps, limitsMap, blockedSet) {
+        filteredApps.filter { !blockedSet.contains(it.packageName) && limitsMap.containsKey(it.packageName) }
+    }
+    val allowedApps = remember(filteredApps, allowedSet, blockedSet, limitsMap) {
+        filteredApps.filter {
+            !blockedSet.contains(it.packageName) && !limitsMap.containsKey(it.packageName) && allowedSet.contains(it.packageName)
+        }
+    }
+    val otherApps = remember(filteredApps, blockedSet, limitsMap, allowedSet) {
+        filteredApps.filter {
+            !blockedSet.contains(it.packageName) && !limitsMap.containsKey(it.packageName) && !allowedSet.contains(it.packageName)
+        }
+    }
+
+    val renderAppRow: @Composable (InstalledAppInfo) -> Unit = { app ->
+        val pkg = app.packageName
+        val isBlocked = blockedSet.contains(pkg)
+        val isAllowed = allowedSet.contains(pkg)
+        val limitMin = limitsMap[pkg]
+        CompactAppRuleRow(
+            app = app,
+            isBlocked = isBlocked,
+            isAllowed = isAllowed,
+            limitMin = limitMin,
+            onToggleBlock = {
+                if (isBlocked) {
+                    blockedSet = blockedSet - pkg
+                } else {
+                    blockedSet = blockedSet + pkg
+                    allowedSet = allowedSet - pkg
+                    limitsMap = limitsMap - pkg
+                }
+            },
+            onCycleLimit = {
+                val nextIdx = if (limitMin == null) 0 else limitSteps.indexOf(limitMin) + 1
+                if (nextIdx >= limitSteps.size) {
+                    limitsMap = limitsMap - pkg
+                } else {
+                    limitsMap = limitsMap + (pkg to limitSteps[nextIdx])
+                    blockedSet = blockedSet - pkg
+                    allowedSet = allowedSet - pkg
+                }
+            },
+            onToggleAllowed = {
+                if (isAllowed) {
+                    allowedSet = allowedSet - pkg
+                } else {
+                    allowedSet = allowedSet + pkg
+                    blockedSet = blockedSet - pkg
+                    limitsMap = limitsMap - pkg
+                }
+            }
+        )
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.94f),
         title = {
             Column {
-                Text("App Rules — ${child.name}", fontWeight = FontWeight.Bold)
                 Text(
-                    "${blockedSet.size} blocked • ${limitsMap.size} limited • ${allowedSet.size} Free/Study (no time count)",
+                    "App Rules — ${child.name}",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "${blockedSet.size} blocked • ${limitsMap.size} limited • ${allowedSet.size} Free/Study",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -2868,41 +4157,51 @@ private fun BlockedAppsDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(440.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .height(470.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    label = { Text("Search apps or package name") },
+                    label = { Text("Search apps or package", style = MaterialTheme.typography.labelSmall) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                EditSectionGroupBox(
+                    title = "➕ Add Custom APK Package",
+                    subtitle = "Manually block by package name",
+                    expanded = customApkExpanded,
+                    onToggleExpand = { customApkExpanded = !customApkExpanded }
                 ) {
-                    OutlinedTextField(
-                        value = customPkgInput,
-                        onValueChange = { customPkgInput = it.trim() },
-                        label = { Text("Custom APK (e.g. com.game.app)") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Button(
-                        onClick = {
-                            val pkg = customPkgInput.trim()
-                            if (pkg.contains('.')) {
-                                blockedSet = blockedSet + pkg
-                                allowedSet = allowedSet - pkg
-                                limitsMap = limitsMap - pkg
-                                customPkgInput = ""
-                            }
-                        }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Block")
+                        OutlinedTextField(
+                            value = customPkgInput,
+                            onValueChange = { customPkgInput = it.trim() },
+                            label = { Text("e.g. com.game.app", style = MaterialTheme.typography.labelSmall) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                val pkg = customPkgInput.trim()
+                                if (pkg.contains('.')) {
+                                    blockedSet = blockedSet + pkg
+                                    allowedSet = allowedSet - pkg
+                                    limitsMap = limitsMap - pkg
+                                    customPkgInput = ""
+                                    blockedExpanded = true
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(40.dp)
+                        ) {
+                            Text("Block", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                 }
 
@@ -2910,111 +4209,60 @@ private fun BlockedAppsDialog(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(filteredApps, key = { it.packageName }) { app ->
-                        val pkg = app.packageName
-                        val isBlocked = blockedSet.contains(pkg)
-                        val isAllowed = allowedSet.contains(pkg)
-                        val limitMin = limitsMap[pkg]
-
-                        val bgColor = when {
-                            isBlocked -> Color(0xFFFFEBEE)
-                            limitMin != null -> Color(0xFFFFF8E1)
-                            isAllowed -> Color(0xFFE8F5E9)
-                            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                    if (blockedApps.isNotEmpty()) {
+                        item(key = "section_blocked") {
+                            EditSectionGroupBox(
+                                title = "🚫 Blocked Apps (${blockedApps.size})",
+                                subtitle = blockedApps.take(3).joinToString(", ") { it.appName },
+                                expanded = isSearching || blockedExpanded,
+                                onToggleExpand = { blockedExpanded = !blockedExpanded }
+                            ) {
+                                blockedApps.forEach { app -> renderAppRow(app) }
+                            }
                         }
+                    }
 
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(bgColor)
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                    if (limitedApps.isNotEmpty()) {
+                        item(key = "section_limited") {
+                            EditSectionGroupBox(
+                                title = "⏱️ Time-Limited (${limitedApps.size})",
+                                subtitle = limitedApps.take(3).joinToString(", ") { "${it.appName} (${limitsMap[it.packageName]}m)" },
+                                expanded = isSearching || limitedExpanded,
+                                onToggleExpand = { limitedExpanded = !limitedExpanded }
+                            ) {
+                                limitedApps.forEach { app -> renderAppRow(app) }
+                            }
+                        }
+                    }
+
+                    if (allowedApps.isNotEmpty()) {
+                        item(key = "section_allowed") {
+                            EditSectionGroupBox(
+                                title = "📚 Free / Study (${allowedApps.size})",
+                                subtitle = allowedApps.take(3).joinToString(", ") { it.appName },
+                                expanded = isSearching || allowedExpanded,
+                                onToggleExpand = { allowedExpanded = !allowedExpanded }
+                            ) {
+                                allowedApps.forEach { app -> renderAppRow(app) }
+                            }
+                        }
+                    }
+
+                    item(key = "section_other_header") {
+                        EditSectionGroupBox(
+                            title = "📱 All Other Apps (${otherApps.size})",
+                            subtitle = "Tap to browse & assign Block / Limit / Free",
+                            expanded = isSearching || otherExpanded,
+                            onToggleExpand = { otherExpanded = !otherExpanded }
                         ) {
-                            Column {
+                            if (otherApps.isEmpty()) {
                                 Text(
-                                    text = app.appName,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = when {
-                                        isBlocked -> Color(0xFFC62828)
-                                        isAllowed -> Color(0xFF2E7D32)
-                                        else -> MaterialTheme.colorScheme.onSurface
-                                    }
-                                )
-                                Text(
-                                    text = pkg,
+                                    "No matching apps.",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                // Block toggle
-                                TextButton(
-                                    onClick = {
-                                        if (isBlocked) {
-                                            blockedSet = blockedSet - pkg
-                                        } else {
-                                            blockedSet = blockedSet + pkg
-                                            allowedSet = allowedSet - pkg
-                                            limitsMap = limitsMap - pkg
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(
-                                        if (isBlocked) "Blocked ✓" else "Block",
-                                        color = if (isBlocked) Color(0xFFC62828) else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = if (isBlocked) FontWeight.Bold else FontWeight.Normal
-                                    )
-                                }
-
-                                // Per-App Limit cycle (Off -> 15m -> 20m -> 30m -> 45m -> 60m -> Off)
-                                TextButton(
-                                    onClick = {
-                                        val nextIdx = if (limitMin == null) 0 else limitSteps.indexOf(limitMin) + 1
-                                        if (nextIdx >= limitSteps.size) {
-                                            limitsMap = limitsMap - pkg
-                                        } else {
-                                            limitsMap = limitsMap + (pkg to limitSteps[nextIdx])
-                                            blockedSet = blockedSet - pkg
-                                            allowedSet = allowedSet - pkg
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(
-                                        if (limitMin != null) "${limitMin}m/day" else "Limit",
-                                        color = if (limitMin != null) Color(0xFFE65100) else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = if (limitMin != null) FontWeight.Bold else FontWeight.Normal
-                                    )
-                                }
-
-                                // Exclusive Free / Study app toggle (excluded from usage time & break count!)
-                                TextButton(
-                                    onClick = {
-                                        if (isAllowed) {
-                                            allowedSet = allowedSet - pkg
-                                        } else {
-                                            allowedSet = allowedSet + pkg
-                                            blockedSet = blockedSet - pkg
-                                            limitsMap = limitsMap - pkg
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(
-                                        if (isAllowed) "Free/Study ✓" else "Free/Study",
-                                        color = if (isAllowed) Color(0xFF2E7D32) else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = if (isAllowed) FontWeight.Bold else FontWeight.Normal
-                                    )
-                                }
+                            } else {
+                                otherApps.forEach { app -> renderAppRow(app) }
                             }
                         }
                     }
@@ -3039,6 +4287,7 @@ private fun QuickLockMessageDialog(
     onSend: (message: String, lockNow: Boolean) -> Unit
 ) {
     var message by remember { mutableStateOf(child.mockingMessage) }
+    var presetsExpanded by remember { mutableStateOf(false) }
     val presets = remember {
         listOf(
             "Haha! Time's up! Go play outside! 😜",
@@ -3051,29 +4300,50 @@ private fun QuickLockMessageDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Lock Screen Text — ${child.name}", fontWeight = FontWeight.Bold) },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.94f),
+        title = {
+            Text(
+                "Lock Screen Text — ${child.name}",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "Type any message to display on ${child.name}'s lock screen (updates live if already locked!).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 OutlinedTextField(
                     value = message,
                     onValueChange = { message = it },
-                    label = { Text("Message shown on lock screen") },
+                    label = { Text("Message shown on lock screen (updates live)", style = MaterialTheme.typography.labelSmall) },
                     minLines = 2,
-                    maxLines = 4,
+                    maxLines = 3,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Text("Quick Messages:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                presets.forEach { preset ->
-                    OutlinedButton(
-                        onClick = { message = preset },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(preset, style = MaterialTheme.typography.bodySmall)
+                EditSectionGroupBox(
+                    title = "💬 Quick Messages (${presets.size})",
+                    subtitle = "Tap to pick a ready-made lock message",
+                    expanded = presetsExpanded,
+                    onToggleExpand = { presetsExpanded = !presetsExpanded }
+                ) {
+                    presets.forEach { preset ->
+                        OutlinedButton(
+                            onClick = {
+                                message = preset
+                                presetsExpanded = false
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.fillMaxWidth().height(34.dp)
+                        ) {
+                            Text(
+                                preset,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -3083,17 +4353,21 @@ private fun QuickLockMessageDialog(
                 OutlinedButton(
                     onClick = {
                         if (message.isNotBlank()) onSend(message.trim(), false)
-                    }
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.height(36.dp)
                 ) {
-                    Text("Save Text")
+                    Text("Save Text", style = MaterialTheme.typography.labelMedium)
                 }
                 Button(
                     onClick = {
                         if (message.isNotBlank()) onSend(message.trim(), true)
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.height(36.dp)
                 ) {
-                    Text("Lock & Show")
+                    Text("Lock & Show", style = MaterialTheme.typography.labelMedium)
                 }
             }
         },
@@ -3110,55 +4384,78 @@ private fun ExtendTimeDialog(
     onExtend: (minutes: Int) -> Unit
 ) {
     var minutes by remember { mutableIntStateOf(15) }
-    val quickRow1 = remember { listOf(1, 5, 10) }
-    val quickRow2 = remember { listOf(15, 20, 30) }
+    val quickPresets = remember { listOf(1, 5, 10, 15, 20, 30) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Extend Time — ${child.name}", fontWeight = FontWeight.Bold) },
-        text = {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.94f),
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "+$minutes min",
-                    style = MaterialTheme.typography.headlineMedium,
+                    "Extend Time — ${child.name}",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "+$minutes min",
+                    style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.ExtraBold,
                     color = MaterialTheme.colorScheme.primary
                 )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Slide or pick 1–30 minutes (also unlocks devices immediately)",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
+                    text = "Pick 1–30 min (unlocks ${child.name}'s devices immediately)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Slider(
                     value = minutes.toFloat(),
                     onValueChange = { minutes = it.toInt().coerceIn(1, 30) },
                     valueRange = 1f..30f,
-                    steps = 28
+                    steps = 28,
+                    modifier = Modifier.height(30.dp)
                 )
+                // All 6 quick presets in one compact row
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    quickRow1.forEach { preset ->
-                        OutlinedButton(
-                            onClick = { minutes = preset },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("+${preset}m") }
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    quickRow2.forEach { preset ->
-                        OutlinedButton(
-                            onClick = { minutes = preset },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("+${preset}m") }
+                    quickPresets.forEach { preset ->
+                        val selected = minutes == preset
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                )
+                                .border(
+                                    1.dp,
+                                    if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable { minutes = preset },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "+${preset}m",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
@@ -3166,9 +4463,11 @@ private fun ExtendTimeDialog(
         confirmButton = {
             Button(
                 onClick = { onExtend(minutes) },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32))
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                modifier = Modifier.height(38.dp)
             ) {
-                Text("Add +${minutes}m")
+                Text("Add +${minutes}m", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
@@ -3491,6 +4790,7 @@ private fun StarRewardsDialog(
     onRedeemStar: () -> Unit
 ) {
     var customReason by remember { mutableStateOf("") }
+    var expandedSection by remember { mutableStateOf<String?>("presets") }
     val chorePresets = remember {
         listOf(
             "📚 Finished homework neatly!",
@@ -3503,73 +4803,99 @@ private fun StarRewardsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("⭐ ${child.name}'s Star Rewards", fontWeight = FontWeight.Bold) },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.94f),
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "⭐ ${child.name}'s Stars",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "⭐ ${child.starsBalance} (1★ = +${child.minutesPerStar}m)",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Color(0xFFE65100)
+                )
+            }
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF8E1)),
-                    modifier = Modifier.fillMaxWidth()
+                Button(
+                    onClick = onRedeemStar,
+                    enabled = child.starsBalance > 0,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.fillMaxWidth().height(38.dp)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            "⭐ ${child.starsBalance} Stars",
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = Color(0xFFE65100)
-                        )
-                        Text(
-                            "1 Star = +${child.minutesPerStar} min bonus screen time",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF795548)
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Button(
-                            onClick = onRedeemStar,
-                            enabled = child.starsBalance > 0,
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("🎁 Redeem 1 Star → +${child.minutesPerStar}m Bonus Time")
-                        }
-                    }
-                }
-
-                Text("Give +1 Star for:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                chorePresets.forEach { preset ->
-                    OutlinedButton(
-                        onClick = { onAwardStar(preset) },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("⭐ $preset", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = customReason,
-                        onValueChange = { customReason = it },
-                        label = { Text("Custom chore / praise") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
+                    Text(
+                        "🎁 Redeem 1 Star → +${child.minutesPerStar}m Bonus Time",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
                     )
-                    Button(
-                        onClick = {
-                            onAwardStar(customReason.trim().ifBlank { "Great job!" })
-                            customReason = ""
+                }
+
+                EditSectionGroupBox(
+                    title = "✨ Quick Award (+1 Star)",
+                    subtitle = "Tap any chore to award +1 star",
+                    expanded = expandedSection == "presets",
+                    onToggleExpand = {
+                        expandedSection = if (expandedSection == "presets") null else "presets"
+                    }
+                ) {
+                    chorePresets.forEach { preset ->
+                        OutlinedButton(
+                            onClick = { onAwardStar(preset) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.fillMaxWidth().height(34.dp)
+                        ) {
+                            Text(
+                                "⭐ $preset",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                    ) { Text("+1 ⭐") }
+                    }
+                }
+
+                EditSectionGroupBox(
+                    title = "✏️ Custom Chore / Praise",
+                    subtitle = "Type your own reason & tap +1 ⭐",
+                    expanded = expandedSection == "custom",
+                    onToggleExpand = {
+                        expandedSection = if (expandedSection == "custom") null else "custom"
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = customReason,
+                            onValueChange = { customReason = it },
+                            label = { Text("Reason", style = MaterialTheme.typography.labelSmall) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                onAwardStar(customReason.trim().ifBlank { "Great job!" })
+                                customReason = ""
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(40.dp)
+                        ) { Text("+1 ⭐", style = MaterialTheme.typography.labelSmall) }
+                    }
                 }
             }
         },

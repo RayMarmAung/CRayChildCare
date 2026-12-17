@@ -119,6 +119,18 @@ class CloudRestSyncEngine {
         return request("PATCH", "$base/families/$familyCode/children/$childId.json", gson.toJson(patch))
     }
 
+    fun patchChildTimeRequest(
+        baseUrl: String,
+        familyCode: String,
+        childId: String,
+        req: com.cray.childcare.shared.model.TimeExtensionRequest
+    ): CloudHttpResult {
+        val base = normalizeBaseUrl(baseUrl)
+        if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        val patch = mapOf("latestTimeRequest" to req)
+        return request("PATCH", "$base/families/$familyCode/children/$childId.json", gson.toJson(patch))
+    }
+
     fun deleteChild(baseUrl: String, familyCode: String, childId: String): CloudHttpResult {
         val base = normalizeBaseUrl(baseUrl)
         if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
@@ -133,15 +145,20 @@ class CloudRestSyncEngine {
         perAppUsedSecondsToday: Map<String, Long>,
         topAppsSecondsToday: Map<String, Long>,
         dailyHistoryMinutes: Map<String, Int>,
+        dailyAppHistoryMinutes: Map<String, Map<String, Int>> = emptyMap(),
         lastUpdatedDate: String
     ): CloudHttpResult {
         val base = normalizeBaseUrl(baseUrl)
         if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
+        val encodedAppHistory = dailyAppHistoryMinutes.mapValues { (_, appMap) ->
+            appMap.mapKeys { it.key.replace(".", DOT_TOKEN) }
+        }
         val payload = mapOf(
             "usedSecondsToday" to usedSecondsToday,
             "perAppUsedSecondsToday" to perAppUsedSecondsToday.mapKeys { it.key.replace(".", DOT_TOKEN) },
             "topAppsSecondsToday" to topAppsSecondsToday.mapKeys { it.key.replace(".", DOT_TOKEN) },
             "dailyHistoryMinutes" to dailyHistoryMinutes,
+            "dailyAppHistoryMinutes" to encodedAppHistory,
             "lastUpdatedDate" to lastUpdatedDate
         )
         return request("PATCH", "$base/families/$familyCode/children/$childId.json", gson.toJson(payload))
@@ -165,6 +182,7 @@ class CloudRestSyncEngine {
             "batteryPercent" to device.batteryPercent,
             "cameraMonitoringActive" to device.cameraMonitoringActive,
             "installedApps" to device.installedApps,
+            "newlyInstalledApps" to device.newlyInstalledApps,
             "mediaVolumePercent" to device.mediaVolumePercent,
             "dailyUsageDate" to device.dailyUsageDate,
             "dailyUsedSecondsByChild" to device.dailyUsedSecondsByChild,
@@ -178,6 +196,7 @@ class CloudRestSyncEngine {
         familyCode: String,
         deviceId: String,
         remoteForceLock: Boolean,
+        remoteForceLockAtMs: Long = 0L,
         iconHidden: Boolean,
         faceRecognitionRequired: Boolean,
         assignedChildId: String?,
@@ -187,6 +206,7 @@ class CloudRestSyncEngine {
         if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
         val payload = mapOf(
             "remoteForceLock" to remoteForceLock,
+            "remoteForceLockAtMs" to remoteForceLockAtMs,
             "iconHidden" to iconHidden,
             "faceRecognitionRequired" to faceRecognitionRequired,
             "assignedChildId" to assignedChildId,
@@ -305,7 +325,10 @@ class CloudRestSyncEngine {
         return child.copy(
             perAppLimitsMinutes = child.perAppLimitsMinutes.mapKeys { it.key.replace(".", DOT_TOKEN) },
             perAppUsedSecondsToday = child.perAppUsedSecondsToday.mapKeys { it.key.replace(".", DOT_TOKEN) },
-            topAppsSecondsToday = child.topAppsSecondsToday.mapKeys { it.key.replace(".", DOT_TOKEN) }
+            topAppsSecondsToday = child.topAppsSecondsToday.mapKeys { it.key.replace(".", DOT_TOKEN) },
+            dailyAppHistoryMinutes = (child.dailyAppHistoryMinutes ?: emptyMap()).mapValues { (_, appMap) ->
+                appMap.mapKeys { it.key.replace(".", DOT_TOKEN) }
+            }
         )
     }
 
@@ -313,7 +336,10 @@ class CloudRestSyncEngine {
         return child.copy(
             perAppLimitsMinutes = child.perAppLimitsMinutes.mapKeys { it.key.replace(DOT_TOKEN, ".") },
             perAppUsedSecondsToday = child.perAppUsedSecondsToday.mapKeys { it.key.replace(DOT_TOKEN, ".") },
-            topAppsSecondsToday = child.topAppsSecondsToday.mapKeys { it.key.replace(DOT_TOKEN, ".") }
+            topAppsSecondsToday = child.topAppsSecondsToday.mapKeys { it.key.replace(DOT_TOKEN, ".") },
+            dailyAppHistoryMinutes = (child.dailyAppHistoryMinutes ?: emptyMap()).mapValues { (_, appMap) ->
+                appMap.mapKeys { it.key.replace(DOT_TOKEN, ".") }
+            }
         )
     }
 

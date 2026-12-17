@@ -37,8 +37,25 @@ enum class LockReason {
     PROHIBITED_APP,
     APP_TIME_UP,
     CAMERA_TAMPER,
-    SHORT_BREAK
+    SHORT_BREAK,
+    FAMILY_TIME
 }
+
+enum class TimeRequestStatus {
+    PENDING,
+    APPROVED,
+    DENIED
+}
+
+data class TimeExtensionRequest(
+    val id: String = UUID.randomUUID().toString(),
+    val requestedMinutes: Int = 10,
+    val reason: String = "",
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val status: TimeRequestStatus = TimeRequestStatus.PENDING,
+    val timestamp: Long = System.currentTimeMillis()
+)
 
 data class InstalledAppInfo(
     val packageName: String = "",
@@ -107,6 +124,8 @@ data class ChildProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "",
     val avatarColorHex: Long = 0xFF6C63FF,
+    val profilePhotoBase64: String = "",
+    val profilePhotoUpdatedAtMs: Long = 0L,
     val dailyLimitMinutes: Int = 60,
     val perDayLimitMinutes: Map<String, Int> = emptyMap(),
     val usedSecondsToday: Long = 0L,
@@ -122,6 +141,12 @@ data class ChildProfile(
     val allowedTimeWindowsEnabled: Boolean = false,
     val allowedTimeWindows: List<AllowedTimeWindow> = emptyList(),
     val forceLocked: Boolean = false,
+    val forceLockedAtMs: Long = 0L,
+    val studyModeUntilMs: Long = 0L,
+    val familyModeUntilMs: Long = 0L,
+    val familyModeMessage: String = "🍽️ Family / Dinner Time! Come join Mom & Dad!",
+    val autoBlockNewApps: Boolean = false,
+    val latestTimeRequest: TimeExtensionRequest? = null,
     val starsBalance: Int = 0,
     val minutesPerStar: Int = 10,
     val usageResetAtMs: Long = 0L,
@@ -149,6 +174,7 @@ data class ChildProfile(
     val perAppUsedSecondsToday: Map<String, Long> = emptyMap(),
     val topAppsSecondsToday: Map<String, Long> = emptyMap(),
     val dailyHistoryMinutes: Map<String, Int> = emptyMap(),
+    val dailyAppHistoryMinutes: Map<String, Map<String, Int>> = emptyMap(),
     val lastUpdatedDate: String = LocalDate.now().toString()
 ) {
     fun effectivePerAppUsedSecondsToday(): Map<String, Long> {
@@ -235,8 +261,48 @@ data class ChildProfile(
         return allowedTimeWindows.none { it.contains(now) }
     }
 
+    /**
+     * Returns true when bedtime is enabled, we are currently past today's morning bedtime unlock time
+     * (i.e. bedtime has finished for today), and the manual parent lock was placed BEFORE that unlock time.
+     * This guarantees a parent lock placed yesterday / last night auto-unlocks after bedtime finishes tomorrow!
+     */
+    fun didBedtimeEndAfter(
+        lockedAtMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        zoneId: java.time.ZoneId = java.time.ZoneId.systemDefault()
+    ): Boolean {
+        if (!bedtimeEnabled) return false
+        val nowZdt = java.time.Instant.ofEpochMilli(nowMs).atZone(zoneId)
+        val today = nowZdt.toLocalDate()
+        val nowTime = nowZdt.toLocalTime()
+        if (isBedtimeNow(nowTime, today)) return false
+
+        val dow = today.dayOfWeek
+        val isWeekendMorning = weekendBedtimeEnabled &&
+            (dow == java.time.DayOfWeek.SATURDAY || dow == java.time.DayOfWeek.SUNDAY)
+        val endH = (if (isWeekendMorning) weekendBedtimeEndHour else bedtimeEndHour).coerceIn(0, 23)
+        val endM = bedtimeEndMinute.coerceIn(0, 59)
+        val todayBedtimeEndMs = today.atTime(endH, endM).atZone(zoneId).toInstant().toEpochMilli()
+
+        if (nowMs < todayBedtimeEndMs) return false
+        if (lockedAtMs <= 0L) {
+            return lastUpdatedDate.isNotBlank() && lastUpdatedDate < today.toString()
+        }
+        return lockedAtMs < todayBedtimeEndMs
+    }
+
+    fun effectiveForceLocked(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (!forceLocked) return false
+        return !didBedtimeEndAfter(forceLockedAtMs, nowMs)
+    }
+
+    fun isStudyModeActive(nowMs: Long = System.currentTimeMillis()): Boolean = studyModeUntilMs > nowMs
+
+    fun isFamilyModeActive(nowMs: Long = System.currentTimeMillis()): Boolean = familyModeUntilMs > nowMs
+
     fun currentLockReason(): LockReason = when {
-        forceLocked -> LockReason.REMOTE_LOCK
+        effectiveForceLocked() -> LockReason.REMOTE_LOCK
+        isFamilyModeActive() -> LockReason.FAMILY_TIME
         isBedtimeNow() -> LockReason.BEDTIME
         isOutsideAllowedWindows() -> LockReason.BEDTIME
         isTimeUp() -> LockReason.TIME_UP
@@ -273,7 +339,8 @@ enum class DeviceCommandType {
     VOLUME_UP,
     VOLUME_DOWN,
     VOLUME_MUTE,
-    SHOW_MESSAGE
+    SHOW_MESSAGE,
+    RING_DEVICE
 }
 
 data class DeviceRemoteCommand(
@@ -293,6 +360,7 @@ data class ManagedDevice(
     val activeChildName: String? = null,
     val isLocked: Boolean = false,
     val remoteForceLock: Boolean = false,
+    val remoteForceLockAtMs: Long = 0L,
     val currentForegroundApp: String = "",
     val activeRunningApps: List<String> = emptyList(),
     val batteryPercent: Int = 100,
@@ -302,6 +370,7 @@ data class ManagedDevice(
     val assignedChildName: String? = null,
     val iconHidden: Boolean = false,
     val installedApps: List<InstalledAppInfo> = emptyList(),
+    val newlyInstalledApps: List<InstalledAppInfo> = emptyList(),
     val mediaVolumePercent: Int = -1,
     val latestCommand: DeviceRemoteCommand? = null,
     val dailyUsageDate: String = LocalDate.now().toString(),
@@ -309,6 +378,12 @@ data class ManagedDevice(
     val dailySlotBitsByChild: Map<String, String> = emptyMap()
 ) {
     fun isOnline(): Boolean = (System.currentTimeMillis() - lastSeenTimestamp) < 180_000L
+
+    fun effectiveRemoteForceLock(child: ChildProfile?, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (!remoteForceLock) return false
+        if (child != null && child.didBedtimeEndAfter(remoteForceLockAtMs, nowMs)) return false
+        return true
+    }
 }
 
 enum class ActivityEventType {
@@ -328,7 +403,9 @@ enum class ActivityEventType {
     SHORT_BREAK_STARTED,
     SHORT_BREAK_ENDED,
     VOICE_CALL_SENT,
-    MATH_REWARD_EARNED
+    MATH_REWARD_EARNED,
+    TIME_REQUEST_SENT,
+    NEW_APP_INSTALLED
 }
 
 data class ActivityLog(

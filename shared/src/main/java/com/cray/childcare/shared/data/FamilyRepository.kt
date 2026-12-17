@@ -16,6 +16,8 @@ import com.cray.childcare.shared.model.MockingStyle
 import com.cray.childcare.shared.model.ReviewSheet
 import com.cray.childcare.shared.model.RewardMode
 import com.cray.childcare.shared.model.SystemAppFilter
+import com.cray.childcare.shared.model.TimeExtensionRequest
+import com.cray.childcare.shared.model.TimeRequestStatus
 import com.cray.childcare.shared.model.VoiceAnnouncement
 import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FieldValue
@@ -91,6 +93,10 @@ class FamilyRepository(
 
     @Volatile
     private var localAdminUpdatedAt: Long = prefs.getLong(KEY_ADMIN_UPDATED_AT, 0L)
+
+    /** Timestamp of the last local admin child save so in-flight cloud polls never clobber fresh edits/photos. */
+    @Volatile
+    private var lastLocalChildSaveAtMs: Long = 0L
 
     /** Highest adminUpdatedAt received on CRayChild so a stale peer Admin never reverts a newer Lock/Unlock! */
     @Volatile
@@ -479,8 +485,7 @@ class FamilyRepository(
                         prefs.edit().putString(KEY_LOCAL_SETTINGS, gson.toJson(_settings.value)).apply()
                     }
                     if (c.isNotEmpty() || isAdminHost) {
-                        _children.value = c
-                        saveLocalChildren()
+                        applyCloudFetchedChildren(c)
                     }
                     if (d.isNotEmpty() || isAdminHost) {
                         _devices.value = d
@@ -532,6 +537,38 @@ class FamilyRepository(
         return out
     }
 
+    private fun resolveLatestProfilePhoto(local: ChildProfile?, remote: ChildProfile): Pair<String, Long> {
+        val rPhoto = remote.profilePhotoBase64.orEmpty()
+        val rTs = remote.profilePhotoUpdatedAtMs
+        if (local == null) return rPhoto to rTs
+        val lPhoto = local.profilePhotoBase64.orEmpty()
+        val lTs = local.profilePhotoUpdatedAtMs
+        return when {
+            lTs > rTs -> lPhoto to lTs
+            rTs > lTs -> rPhoto to rTs
+            rPhoto.isNotBlank() -> rPhoto to rTs
+            else -> lPhoto to lTs
+        }
+    }
+
+    private fun applyCloudFetchedChildren(remoteChildren: List<ChildProfile>) {
+        // Avoid letting an in-flight GET poll overwrite a local save that is still uploading / propagating in KV
+        if (isAdminHost && (System.currentTimeMillis() - lastLocalChildSaveAtMs) < 4_500L) {
+            return
+        }
+        val localById = _children.value.associateBy { it.id }
+        val merged = remoteChildren.map { rc ->
+            val lc = localById[rc.id]
+            val (photo, photoTs) = resolveLatestProfilePhoto(lc, rc)
+            rc.copy(
+                profilePhotoBase64 = photo,
+                profilePhotoUpdatedAtMs = photoTs
+            )
+        }.sortedBy { it.name.lowercase() }
+        _children.value = merged
+        saveLocalChildren()
+    }
+
     /**
      * Merges a snapshot received from a peer CRayAdmin phone (e.g. Mom's phone <-> Dad's phone)
      * so both parents always see the latest rules, locks, children, devices, and activity logs!
@@ -549,25 +586,41 @@ class FamilyRepository(
             val localById = _children.value.associateBy { it.id }
             val mergedChildren = peer.children.map { pc ->
                 val lc = localById[pc.id]
+                val (photo, photoTs) = resolveLatestProfilePhoto(lc, pc)
                 if (lc != null && lc.lastUpdatedDate == pc.lastUpdatedDate) {
                     pc.copy(
+                        profilePhotoBase64 = photo,
+                        profilePhotoUpdatedAtMs = photoTs,
                         usedSecondsToday = maxOf(pc.usedSecondsToday, lc.usedSecondsToday),
                         topAppsSecondsToday = mergeMaxLongMaps(pc.topAppsSecondsToday, lc.topAppsSecondsToday),
                         perAppUsedSecondsToday = mergeMaxLongMaps(pc.perAppUsedSecondsToday, lc.perAppUsedSecondsToday)
                     )
                 } else {
-                    pc
+                    pc.copy(
+                        profilePhotoBase64 = photo,
+                        profilePhotoUpdatedAtMs = photoTs
+                    )
                 }
             }.sortedBy { it.name.lowercase() }
             _children.value = mergedChildren
             saveLocalChildren()
         } else if (peer.children.isNotEmpty()) {
-            // Even when parent rules didn't change, always merge higher live usage seconds & newer child voice replies from peer Admin!
+            // Even when parent rules didn't change, always merge higher live usage seconds, newer profile photos & newer child voice replies from peer Admin!
             val peerById = peer.children.associateBy { it.id }
             var changed = false
             val updated = _children.value.map { lc ->
                 val pc = peerById[lc.id]
                 var next = lc
+                if (pc != null) {
+                    val (photo, photoTs) = resolveLatestProfilePhoto(next, pc)
+                    if (photo != next.profilePhotoBase64.orEmpty() || photoTs != next.profilePhotoUpdatedAtMs) {
+                        changed = true
+                        next = next.copy(
+                            profilePhotoBase64 = photo,
+                            profilePhotoUpdatedAtMs = photoTs
+                        )
+                    }
+                }
                 if (pc != null && pc.lastUpdatedDate == lc.lastUpdatedDate && pc.usedSecondsToday > lc.usedSecondsToday) {
                     changed = true
                     next = next.copy(
@@ -581,6 +634,11 @@ class FamilyRepository(
                 if (peerReply != null && peerReply.timestamp > (next.latestChildVoiceReply?.timestamp ?: 0L)) {
                     changed = true
                     next = next.copy(latestChildVoiceReply = peerReply)
+                }
+                val peerReq = pc?.latestTimeRequest
+                if (peerReq != null && peerReq.timestamp > (next.latestTimeRequest?.timestamp ?: 0L)) {
+                    changed = true
+                    next = next.copy(latestTimeRequest = peerReq)
                 }
                 next
             }
@@ -685,8 +743,7 @@ class FamilyRepository(
                             prefs.edit().putString(KEY_LOCAL_SETTINGS, gson.toJson(s)).apply()
                         }
                         if (c.isNotEmpty() || !isAdminHost) {
-                            _children.value = c
-                            saveLocalChildren()
+                            applyCloudFetchedChildren(c)
                         }
                         if (d.isNotEmpty() || isAdminHost) {
                             _devices.value = d
@@ -828,6 +885,8 @@ class FamilyRepository(
                         id = doc.id,
                         name = doc.getString("name") ?: "Child",
                         avatarColorHex = doc.getLong("avatarColorHex") ?: 0xFF6C63FF,
+                        profilePhotoBase64 = doc.getString("profilePhotoBase64") ?: "",
+                        profilePhotoUpdatedAtMs = doc.getLong("profilePhotoUpdatedAtMs") ?: 0L,
                         dailyLimitMinutes = (doc.getLong("dailyLimitMinutes") ?: 60L).toInt(),
                         usedSecondsToday = doc.getLong("usedSecondsToday") ?: 0L,
                         bonusMinutesToday = (doc.getLong("bonusMinutesToday") ?: 0L).toInt(),
@@ -837,6 +896,12 @@ class FamilyRepository(
                         bedtimeEndHour = (doc.getLong("bedtimeEndHour") ?: 7L).toInt(),
                         bedtimeEndMinute = (doc.getLong("bedtimeEndMinute") ?: 0L).toInt(),
                         forceLocked = doc.getBoolean("forceLocked") ?: false,
+                        forceLockedAtMs = doc.getLong("forceLockedAtMs") ?: 0L,
+                        studyModeUntilMs = doc.getLong("studyModeUntilMs") ?: 0L,
+                        familyModeUntilMs = doc.getLong("familyModeUntilMs") ?: 0L,
+                        familyModeMessage = doc.getString("familyModeMessage")
+                            ?: "🍽️ Family / Dinner Time! Come join Mom & Dad!",
+                        autoBlockNewApps = doc.getBoolean("autoBlockNewApps") ?: false,
                         mockingMessage = doc.getString("mockingMessage") ?: "Haha! Time's up! Go play outside!",
                         mockingStyle = runCatching {
                             MockingStyle.valueOf(doc.getString("mockingStyle") ?: MockingStyle.TONGUE_OUT.name)
@@ -936,6 +1001,7 @@ class FamilyRepository(
                         activeChildName = doc.getString("activeChildName"),
                         isLocked = doc.getBoolean("isLocked") ?: false,
                         remoteForceLock = doc.getBoolean("remoteForceLock") ?: false,
+                        remoteForceLockAtMs = doc.getLong("remoteForceLockAtMs") ?: 0L,
                         currentForegroundApp = doc.getString("currentForegroundApp") ?: "",
                         activeRunningApps = (doc.get("activeRunningApps") as? List<*>)
                             ?.mapNotNull { it as? String } ?: emptyList(),
@@ -1039,6 +1105,9 @@ class FamilyRepository(
 
         val db = firestore
         if (db == null) {
+            if (isAdminHost) {
+                lastLocalChildSaveAtMs = System.currentTimeMillis()
+            }
             val updated = _children.value.filterNot { it.id == child.id } + child
             _children.value = updated.sortedBy { it.name.lowercase() }
             saveLocalChildren()
@@ -1061,6 +1130,8 @@ class FamilyRepository(
         val data = mapOf(
             "name" to child.name,
             "avatarColorHex" to child.avatarColorHex,
+            "profilePhotoBase64" to child.profilePhotoBase64.orEmpty(),
+            "profilePhotoUpdatedAtMs" to child.profilePhotoUpdatedAtMs,
             "dailyLimitMinutes" to child.dailyLimitMinutes,
             "usedSecondsToday" to child.effectiveUsedSecondsToday(),
             "bonusMinutesToday" to child.effectiveBonusMinutesToday(),
@@ -1070,6 +1141,11 @@ class FamilyRepository(
             "bedtimeEndHour" to child.bedtimeEndHour,
             "bedtimeEndMinute" to child.bedtimeEndMinute,
             "forceLocked" to child.forceLocked,
+            "forceLockedAtMs" to child.forceLockedAtMs,
+            "studyModeUntilMs" to child.studyModeUntilMs,
+            "familyModeUntilMs" to child.familyModeUntilMs,
+            "familyModeMessage" to child.familyModeMessage,
+            "autoBlockNewApps" to child.autoBlockNewApps,
             "mockingMessage" to child.mockingMessage,
             "mockingStyle" to child.mockingStyle.name,
             "lockWallpaper" to child.lockWallpaper.name,
@@ -1182,6 +1258,7 @@ class FamilyRepository(
                             perAppUsedSecondsToday = updatedChild.perAppUsedSecondsToday,
                             topAppsSecondsToday = updatedChild.topAppsSecondsToday,
                             dailyHistoryMinutes = updatedChild.dailyHistoryMinutes,
+                            dailyAppHistoryMinutes = updatedChild.dailyAppHistoryMinutes,
                             lastUpdatedDate = updatedChild.lastUpdatedDate
                         )
                     }
@@ -1321,11 +1398,12 @@ class FamilyRepository(
     suspend fun setAllDevicesLocked(locked: Boolean) {
         val code = getSavedFamilyCode()
         if (code.isBlank()) return
+        val lockTs = if (locked) System.currentTimeMillis() else 0L
         val db = firestore
         if (db == null) {
-            _children.value = _children.value.map { it.copy(forceLocked = locked) }
+            _children.value = _children.value.map { it.copy(forceLocked = locked, forceLockedAtMs = lockTs) }
                 .sortedBy { it.name.lowercase() }
-            _devices.value = _devices.value.map { it.copy(remoteForceLock = locked) }
+            _devices.value = _devices.value.map { it.copy(remoteForceLock = locked, remoteForceLockAtMs = lockTs) }
                 .sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
             saveLocalChildren()
             saveLocalDevices()
@@ -1342,6 +1420,7 @@ class FamilyRepository(
                             familyCode = code,
                             deviceId = d.deviceId,
                             remoteForceLock = locked,
+                            remoteForceLockAtMs = lockTs,
                             iconHidden = d.iconHidden,
                             faceRecognitionRequired = d.faceRecognitionRequired,
                             assignedChildId = d.assignedChildId,
@@ -1362,28 +1441,30 @@ class FamilyRepository(
      */
     fun applyInstantLockStateLocally(deviceId: String, childId: String?, locked: Boolean) {
         if (isAdminHost) return
+        val lockTs = if (locked) System.currentTimeMillis() else 0L
         _devices.value = _devices.value.map { dev ->
-            if (dev.deviceId == deviceId) dev.copy(remoteForceLock = locked) else dev
+            if (dev.deviceId == deviceId) dev.copy(remoteForceLock = locked, remoteForceLockAtMs = lockTs) else dev
         }
         if (!locked || childId != null) {
             _children.value = _children.value.map { c ->
                 if (childId == null || c.id == childId) {
-                    if (!locked) c.copy(forceLocked = false)
-                    else c.copy(forceLocked = true)
+                    if (!locked) c.copy(forceLocked = false, forceLockedAtMs = 0L)
+                    else c.copy(forceLocked = true, forceLockedAtMs = lockTs)
                 } else c
             }
         }
     }
 
     suspend fun setChildForceLock(child: ChildProfile, locked: Boolean) {
+        val lockTs = if (locked) System.currentTimeMillis() else 0L
         // 1. Update Admin state FIRST so any immediate child /sync poll sees the new state!
-        saveChild(child.copy(forceLocked = locked))
+        saveChild(child.copy(forceLocked = locked, forceLockedAtMs = lockTs))
         if (!locked) {
             // Also clear remoteForceLock on devices belonging to this child so Unlock works cleanly!
             _devices.value
                 .filter { it.remoteForceLock && (it.assignedChildId == child.id || it.activeChildId == child.id || _children.value.size == 1) }
                 .forEach { dev ->
-                    updateDeviceStatus(dev.copy(remoteForceLock = false))
+                    updateDeviceStatus(dev.copy(remoteForceLock = false, remoteForceLockAtMs = 0L))
                 }
         }
         // 2. Fire 35-byte direct UDP action for instant (~10ms) Lock/Unlock!
@@ -1413,6 +1494,7 @@ class FamilyRepository(
             val toSave = if (!isAdminHost && existing != null) {
                 device.copy(
                     remoteForceLock = existing.remoteForceLock,
+                    remoteForceLockAtMs = existing.remoteForceLockAtMs,
                     iconHidden = existing.iconHidden,
                     faceRecognitionRequired = existing.faceRecognitionRequired,
                     assignedChildId = existing.assignedChildId,
@@ -1431,6 +1513,7 @@ class FamilyRepository(
                             familyCode = code,
                             deviceId = toSave.deviceId,
                             remoteForceLock = toSave.remoteForceLock,
+                            remoteForceLockAtMs = toSave.remoteForceLockAtMs,
                             iconHidden = toSave.iconHidden,
                             faceRecognitionRequired = toSave.faceRecognitionRequired,
                             assignedChildId = toSave.assignedChildId,
@@ -1463,6 +1546,7 @@ class FamilyRepository(
             "activeChildName" to device.activeChildName,
             "isLocked" to device.isLocked,
             "remoteForceLock" to device.remoteForceLock,
+            "remoteForceLockAtMs" to device.remoteForceLockAtMs,
             "currentForegroundApp" to device.currentForegroundApp,
             "activeRunningApps" to device.activeRunningApps,
             "batteryPercent" to device.batteryPercent,
@@ -1529,16 +1613,17 @@ class FamilyRepository(
     }
 
     suspend fun setDeviceRemoteForceLock(device: ManagedDevice, locked: Boolean) {
+        val lockTs = if (locked) System.currentTimeMillis() else 0L
         // 1. Always merge against the LATEST device in _devices.value so we never overwrite live isLocked!
         val latest = _devices.value.find { it.deviceId == device.deviceId } ?: device
-        updateDeviceStatus(latest.copy(remoteForceLock = locked))
+        updateDeviceStatus(latest.copy(remoteForceLock = locked, remoteForceLockAtMs = lockTs))
         if (!locked) {
             // Also clear forceLocked on the device's assigned/active child so Unlock works cleanly!
             val linkedChild = _children.value.find {
                 it.id == latest.assignedChildId || it.id == latest.activeChildId
             } ?: _children.value.firstOrNull()
             if (linkedChild != null && linkedChild.forceLocked) {
-                saveChild(linkedChild.copy(forceLocked = false))
+                saveChild(linkedChild.copy(forceLocked = false, forceLockedAtMs = 0L))
             }
         }
         // 2. Fire 35-byte direct UDP action for instant (~10ms) Lock/Unlock!
@@ -1639,6 +1724,7 @@ class FamilyRepository(
         val merged = if (existing != null) {
             incoming.copy(
                 remoteForceLock = existing.remoteForceLock,
+                remoteForceLockAtMs = existing.remoteForceLockAtMs,
                 iconHidden = existing.iconHidden,
                 faceRecognitionRequired = existing.faceRecognitionRequired,
                 assignedChildId = existing.assignedChildId,
@@ -1803,7 +1889,19 @@ class FamilyRepository(
         }
         val history = current.dailyHistoryMinutes.toMutableMap()
         history[today] = newUsedMinutes
-        val trimmedHistory = history.entries.sortedByDescending { it.key }.take(14).associate { it.key to it.value }
+        val trimmedHistory = history.entries.sortedByDescending { it.key }.take(365).associate { it.key to it.value }
+
+        // Keep per-day app usage minutes (top 8 apps/day, up to 365 days) for Weekly/Monthly/Yearly Pie Charts!
+        val appHistory = (current.dailyAppHistoryMinutes ?: emptyMap()).toMutableMap()
+        val todayAppMins = baseTopApps.entries
+            .filter { it.value >= 60L }
+            .sortedByDescending { it.value }
+            .take(8)
+            .associate { it.key to (it.value / 60L).toInt() }
+        if (todayAppMins.isNotEmpty()) {
+            appHistory[today] = todayAppMins
+        }
+        val trimmedAppHistory = appHistory.entries.sortedByDescending { it.key }.take(365).associate { it.key to it.value }
 
         val updated = current.copy(
             usedSecondsToday = newUsedSeconds,
@@ -1811,6 +1909,7 @@ class FamilyRepository(
             perAppUsedSecondsToday = basePerApp,
             topAppsSecondsToday = baseTopApps,
             dailyHistoryMinutes = trimmedHistory,
+            dailyAppHistoryMinutes = trimmedAppHistory,
             lastUpdatedDate = today
         )
         val list = _children.value.filterNot { it.id == updated.id } + updated
@@ -1846,6 +1945,168 @@ class FamilyRepository(
             val type = object : TypeToken<List<ActivityLog>>() {}.type
             _logs.value = runCatching<List<ActivityLog>> { gson.fromJson(logsJson, type) }
                 .getOrDefault(emptyList())
+        }
+    }
+
+    /** Child taps "Ask Mom/Dad for More Time" on lock screen. */
+    suspend fun sendTimeExtensionRequest(
+        childId: String,
+        childName: String,
+        requestedMinutes: Int,
+        reason: String
+    ) {
+        val code = getSavedFamilyCode()
+        if (code.isBlank() || childId.isBlank()) return
+        val req = TimeExtensionRequest(
+            requestedMinutes = requestedMinutes.coerceIn(5, 30),
+            reason = reason.ifBlank { "Please! 🙏" },
+            deviceId = getOrCreateDeviceId(),
+            deviceName = getSavedDeviceName(),
+            status = TimeRequestStatus.PENDING,
+            timestamp = System.currentTimeMillis()
+        )
+        _children.value = _children.value.map { c ->
+            if (c.id == childId) c.copy(latestTimeRequest = req) else c
+        }
+        saveLocalChildren()
+
+        val db = firestore
+        if (db == null) {
+            val cloudUrl = activeCloudUrl()
+            if (cloudUrl.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    cloudRestSync.patchChildTimeRequest(cloudUrl, code, childId, req)
+                }
+            }
+        } else {
+            val map = mapOf(
+                "latestTimeRequest" to mapOf(
+                    "id" to req.id,
+                    "requestedMinutes" to req.requestedMinutes,
+                    "reason" to req.reason,
+                    "deviceId" to req.deviceId,
+                    "deviceName" to req.deviceName,
+                    "status" to req.status.name,
+                    "timestamp" to req.timestamp
+                )
+            )
+            db.collection("families").document(code)
+                .collection("children").document(childId)
+                .set(map, SetOptions.merge()).await()
+        }
+
+        logActivity(
+            ActivityLog(
+                childId = childId,
+                childName = childName,
+                deviceId = getOrCreateDeviceId(),
+                deviceName = getSavedDeviceName(),
+                eventType = ActivityEventType.TIME_REQUEST_SENT,
+                message = "$childName requested +${req.requestedMinutes}m: \"${req.reason}\""
+            )
+        )
+    }
+
+    /** Parent approves or denies a child's pending "Ask for More Time" request. */
+    suspend fun respondToTimeRequest(child: ChildProfile, approve: Boolean) {
+        val req = child.latestTimeRequest ?: return
+        val updatedReq = req.copy(
+            status = if (approve) TimeRequestStatus.APPROVED else TimeRequestStatus.DENIED
+        )
+        val today = LocalDate.now().toString()
+        val updatedChild = if (approve) {
+            child.copy(
+                bonusMinutesToday = child.effectiveBonusMinutesToday() + req.requestedMinutes,
+                forceLocked = false,
+                forceLockedAtMs = 0L,
+                latestTimeRequest = updatedReq,
+                lastUpdatedDate = today
+            )
+        } else {
+            child.copy(latestTimeRequest = updatedReq)
+        }
+        saveChild(updatedChild)
+        if (approve) {
+            // Also clear any remoteForceLock on devices belonging to this child so it unlocks immediately
+            _devices.value
+                .filter { it.remoteForceLock && (it.assignedChildId == child.id || it.activeChildId == child.id || _children.value.size == 1) }
+                .forEach { dev ->
+                    updateDeviceStatus(dev.copy(remoteForceLock = false, remoteForceLockAtMs = 0L))
+                }
+            val code = getSavedFamilyCode()
+            if (code.isNotBlank()) {
+                lanSync.sendInstantActionToChildren(code, "UNLOCK_CHILD", child.id)
+            }
+        }
+        logActivity(
+            ActivityLog(
+                childId = child.id,
+                childName = child.name,
+                deviceId = getOrCreateDeviceId(),
+                deviceName = "Parent Admin",
+                eventType = if (approve) ActivityEventType.BONUS_TIME_ADDED else ActivityEventType.LOCKED_REMOTE,
+                message = if (approve) {
+                    "Approved ${child.name}'s request (+${req.requestedMinutes}m bonus)"
+                } else {
+                    "Declined ${child.name}'s +${req.requestedMinutes}m request"
+                }
+            )
+        )
+    }
+
+    /** One-tap Study Mode for all children (0 = turn off; >0 = only Free/Study apps allowed for N minutes). */
+    suspend fun setStudyModeForAll(durationMinutes: Int) {
+        val untilMs = if (durationMinutes > 0) System.currentTimeMillis() + durationMinutes * 60_000L else 0L
+        _children.value.forEach { child ->
+            saveChild(child.copy(studyModeUntilMs = untilMs))
+        }
+    }
+
+    /** One-tap Family / Dinner Mode for all children (0 = turn off; >0 = timed friendly lock that auto-unlocks). */
+    suspend fun setFamilyModeForAll(
+        durationMinutes: Int,
+        message: String = "🍽️ Family / Dinner Time! Come join Mom & Dad!"
+    ) {
+        val untilMs = if (durationMinutes > 0) System.currentTimeMillis() + durationMinutes * 60_000L else 0L
+        _children.value.forEach { child ->
+            saveChild(
+                child.copy(
+                    familyModeUntilMs = untilMs,
+                    familyModeMessage = message
+                )
+            )
+        }
+    }
+
+    /** Parent approves or blocks a newly installed app reported by a child device. */
+    suspend fun resolveNewAppAlert(device: ManagedDevice, app: InstalledAppInfo, blockApp: Boolean) {
+        val latestDev = _devices.value.find { it.deviceId == device.deviceId } ?: device
+        val remaining = latestDev.newlyInstalledApps.filterNot { it.packageName == app.packageName }
+        val updatedDev = latestDev.copy(newlyInstalledApps = remaining)
+        _devices.value = _devices.value.filterNot { it.deviceId == updatedDev.deviceId } + updatedDev
+        saveLocalDevices()
+        markAdminStateChangedAndBroadcast()
+        val code = getSavedFamilyCode()
+        val cloudUrl = activeCloudUrl()
+        if (firestore == null && cloudUrl.isNotBlank() && code.isNotBlank()) {
+            bgScope.launch {
+                cloudRestSync.patchDeviceHeartbeatFromChild(cloudUrl, code, updatedDev)
+            }
+        }
+        if (blockApp) {
+            val targetChildren = _children.value.filter {
+                it.id == latestDev.assignedChildId || it.id == latestDev.activeChildId || _children.value.size == 1
+            }.ifEmpty { _children.value }
+            targetChildren.forEach { child ->
+                if (!child.blockedPackages.contains(app.packageName)) {
+                    saveChild(
+                        child.copy(
+                            blockedPackages = child.blockedPackages + app.packageName,
+                            allowedPackages = child.allowedPackages - app.packageName
+                        )
+                    )
+                }
+            }
         }
     }
 

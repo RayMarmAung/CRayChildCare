@@ -312,6 +312,7 @@ class LockdownOverlayManager(private val context: Context) {
         onMathRewardSolved: (solvedEquation: String) -> Unit = {},
         allowedPackages: List<String> = emptyList(),
         onLaunchAllowedApp: (String) -> Unit = {},
+        onRequestMoreTime: ((minutes: Int, reason: String) -> Unit)? = null,
         onParentUnlocked: () -> Unit
     ) {
         if (!Settings.canDrawOverlays(context)) return
@@ -1000,6 +1001,66 @@ class LockdownOverlayManager(private val context: Context) {
                 }
             }
             root.addView(allowedBtn)
+        }
+
+        // Child "Ask Mom/Dad for More Time" quick request button (1-tap approve/deny on Admin)
+        if (onRequestMoreTime != null && !isTestPreview) {
+            var requestSent = false
+            val reqBox = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                visibility = View.GONE
+                val bg = GradientDrawable().apply {
+                    setColor(if (isDarkBg) Color.parseColor("#DD1E2A4A") else Color.parseColor("#F5E3F2FD"))
+                    cornerRadius = dp(14).toFloat()
+                    setStroke(dp(2), Color.parseColor("#1976D2"))
+                }
+                background = bg
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(dp(260), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+            val askBtn = Button(context).apply {
+                text = "🙋 Ask Mom/Dad for More Time"
+                setBackgroundColor(Color.parseColor("#00897B"))
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(dp(240), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+                setOnClickListener {
+                    if (!requestSent) {
+                        reqBox.visibility = if (reqBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                    }
+                }
+            }
+            val options = listOf(
+                Triple(10, "Finishing homework 📚", "+10m • Finishing homework 📚"),
+                Triple(10, "5 min left in video 🎬", "+10m • 5 min left in video 🎬"),
+                Triple(15, "Please! One more game 🙏", "+15m • Please! 🙏")
+            )
+            options.forEach { (mins, reason, label) ->
+                val optBtn = Button(context).apply {
+                    text = label
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setBackgroundColor(Color.parseColor("#1976D2"))
+                    setTextColor(Color.WHITE)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(4) }
+                    setOnClickListener {
+                        requestSent = true
+                        reqBox.visibility = View.GONE
+                        askBtn.text = "⏳ Asked Mom & Dad (+${mins}m)!"
+                        askBtn.isEnabled = false
+                        onRequestMoreTime(mins, reason)
+                    }
+                }
+                reqBox.addView(optBtn)
+            }
+            root.addView(askBtn)
+            root.addView(reqBox)
         }
 
         val unlockToggleBtn = Button(context).apply {

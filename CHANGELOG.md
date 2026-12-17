@@ -2,6 +2,24 @@
 
 All notable features and fixes for **CRayChildCare** (`CRayAdmin` & `CRayChild`).
 
+## [v1.3.0] - 2026-12-17
+### Added
+- **Child Profile Photos (Synced Across All Admin Devices)**: Tap any child's avatar on the Children tab (or inside Add/Edit Child) to pick, change, or remove a square-cropped, EXIF-oriented profile photo (`192×192` JPEG) with timestamped conflict-free sync across LAN, Cloud REST, and Firestore.
+- **Compact & Foldable Admin UI Across All Tabs**:
+  - **Children Tab**: Two-row action layout (`Extend`, `Face`, `Apps`, `Lock Text`, `Stars`, `Reset Today` in Row 1; `Msg All`, `Call All`, `Lock/Unlock` in Row 2) with Delete icon moved right beside Edit (pencil) with confirmation dialog.
+  - **Edit Child Dialog**: Single-row `Avatar + Name + Change/Remove Photo` header and 6 foldable accordion GroupBoxes with live summaries (`Daily Shared Limit`, `Bedtime Lock`, `Allowed Time Windows`, `Lock Screen & Alerts`, `Healthy Short Break`, `Stars & Rewards`).
+  - **App Rules, Extend, Lock Text, Stars, Face & Settings**: Compact wider dialogs, foldable rule categories & quick presets, single-row app rule chips, and foldable `Sync Mode` & `Parent Controls` GroupBoxes.
+  - **Devices Tab**: Compact device cards with foldable `🎛️ Controls` (`Stop / Vol- / Vol+ / Mute` row, `Msg / Call / 🔔 Ring` row, `Show/Hide Icon / Face Rec` row) and dedicated bottom `Lock / Unlock` row.
+- **Advanced Activity & Reports (`Daily / Weekly / Monthly / Yearly`)**:
+  - 4-period usage analytics with 365-day history retention (`dailyHistoryMinutes` & `dailyAppHistoryMinutes`), **APK Usage Donut Pie Chart**, **Smart Advice Banner** (`Reduce` / `Keep` / `Increase`) with 1-tap **`⚡ Lower Daily Limit -15m`** / **`⭐ Award +1 Star`** actions, and **A4 PDF Report Export** (`📄 PDF`).
+- **🙋 Child "Ask for More Time" Requests**: Lock-screen request button (`+10m` / `+15m` with quick reason) that appears as a live banner in `CRayAdmin` with 1-tap **✓ Allow** / **✕ Deny**.
+- **📚 One-Tap Study Mode (45m) & 🍽️ Family / Dinner Mode (30m)**: Quick routine toggles on the Children tab — Study Mode temporarily allows only `Free / Study` apps, and Family Mode sets a friendly timed lock that auto-unlocks when finished.
+- **🔔 "Find My Tablet" Loud Ring**: Rings a child's device loudly for 12 seconds (even when muted) and restores volume afterward.
+- **🆕 New App Installed Alerts & Auto-Block**: Automatically detects newly installed apps/games on child devices, shows a 1-tap **Block / Allow** alert banner in `CRayAdmin`, and supports optional **Auto-Block Newly Installed Apps** per child.
+
+### Fixed
+- **Automatic Morning Unlock After Parent Lock + Bedtime**: Parent locks placed before bedtime finishes (e.g., last night or during bedtime) now **automatically unlock** once tomorrow's bedtime schedule ends, while locks placed *after* today's bedtime stay locked until unlocked or the next morning.
+
 ## [v1.2.0] - 2026-12-17
 ### Added
 - **Instant (~25ms) Closed-Loop Lock / Unlock & Global Lock/Unlock**: Added direct UDP action push (`CRAY_ACT`) + instant 25-byte UDP confirmation ACK (`CRAY_ACK`) from Child → Admin so `Lock Now` / `Unlock` / `LOCK ALL NOW` / `UNLOCK ALL` flip only once the child tablet confirms, with zero bounce.

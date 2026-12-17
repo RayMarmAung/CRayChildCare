@@ -115,37 +115,53 @@ fun FaceEnrollmentScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = if (collectedEmbeddings.size < targetSamples) {
-                    "Step ${collectedEmbeddings.size + 1} of $targetSamples: ${prompts[collectedEmbeddings.size.coerceAtMost(prompts.lastIndex)]}"
-                } else {
-                    "All $targetSamples samples captured!"
-                },
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center
-            )
-
-            Spacer(Modifier.height(8.dp))
-
-            LinearProgressIndicator(
-                progress = { collectedEmbeddings.size.toFloat() / targetSamples.toFloat() },
+            // Compact Step + Status header strip
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(8.dp),
-            )
-
-            Spacer(Modifier.height(16.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (collectedEmbeddings.size < targetSamples) {
+                            "Step ${collectedEmbeddings.size + 1}/$targetSamples: ${prompts[collectedEmbeddings.size.coerceAtMost(prompts.lastIndex)]}"
+                        } else {
+                            "All $targetSamples samples captured!"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { collectedEmbeddings.size.toFloat() / targetSamples.toFloat() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                )
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             // Camera Preview with Oval Guide
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(Color.Black, RoundedCornerShape(24.dp))
+                    .background(Color.Black, RoundedCornerShape(20.dp))
             ) {
                 AndroidView(
                     factory = { ctx ->
@@ -206,20 +222,9 @@ fun FaceEnrollmentScreen(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
-
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
-
-            Spacer(Modifier.height(16.dp))
-
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (collectedEmbeddings.size < targetSamples) {
                     Button(
@@ -246,7 +251,7 @@ fun FaceEnrollmentScreen(
                         enabled = !isCapturing,
                         modifier = Modifier
                             .weight(1f)
-                            .height(54.dp)
+                            .height(48.dp)
                     ) {
                         Icon(Icons.Default.CameraAlt, contentDescription = null)
                         Spacer(Modifier.padding(4.dp))
@@ -258,7 +263,7 @@ fun FaceEnrollmentScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
                         modifier = Modifier
                             .weight(1f)
-                            .height(54.dp)
+                            .height(48.dp)
                     ) {
                         Icon(Icons.Default.CheckCircle, contentDescription = null)
                         Spacer(Modifier.padding(4.dp))
