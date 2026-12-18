@@ -7,7 +7,7 @@
   <strong>Open-Source Android Parental Control, Face-Recognition Screen Time, Study Rewards &amp; Family Voice Call Suite</strong>
 </p>
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL v3" /></a>
   <img src="https://img.shields.io/badge/Platform-Android%208.0%2B-3DDC84.svg" alt="Android 8.0+" />
   <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF.svg" alt="Kotlin & Jetpack Compose" />
 </p>
@@ -156,5 +156,5 @@ keyPassword=YOUR_KEY_PASSWORD
 
 ## License
 
-This project is open source and licensed under the **[MIT License](LICENSE)**.  
+This project is open source and licensed under the **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**.  
 Bundled **Noto Sans Myanmar** fonts are licensed under the **SIL Open Font License 1.1**.
