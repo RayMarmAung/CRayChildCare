@@ -2,6 +2,12 @@
 
 All notable features and fixes for **CRayChildCare** (`CRayAdmin` & `CRayChild`).
 
+## [v1.5.0] - 2026-12-18
+### Added
+- **Built-in VPS Cloud Sync + Simple Wi-Fi Only Mode Toggle**: Pre-configured both `CRayAdmin` and `CRayChild` with the dedicated VPS Cloud Sync Relay so 4G/5G Mobile Data & Wi-Fi sync works immediately out of the box with zero URL setup. Simplified Sync Mode UI to a single **Wi-Fi Only Mode** toggle in both apps.
+- **Self-Hosted VPS Sync Relay (`vps-server/`)**: Added zero-dependency Node.js relay server (`vps-server/server.js`) with atomic disk persistence and `systemd` service (`vps-server/cray-sync.service`).
+- **Admin Alert Notifications & Lock/Foreground Policy Helpers**: Added `AdminAlertNotifier`, `ForegroundAppResolver`, `LockPolicyHelper`, and `MathQuizGenerator` with expanded unit tests (`NewFeaturesUnitTest`) and Accessibility/Overlay lock hardening on `CRayChild`.
+
 ## [v1.3.0] - 2026-12-17
 ### Added
 - **Child Profile Photos (Synced Across All Admin Devices)**: Tap any child's avatar on the Children tab (or inside Add/Edit Child) to pick, change, or remove a square-cropped, EXIF-oriented profile photo (`192×192` JPEG) with timestamped conflict-free sync across LAN, Cloud REST, and Firestore.

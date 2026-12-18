@@ -32,6 +32,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.cray.childcare.shared.model.LockWallpaper
+import com.cray.childcare.shared.model.MathDifficulty
+import com.cray.childcare.shared.model.MathQuizGenerator
 import com.cray.childcare.shared.model.MockingStyle
 import com.cray.childcare.shared.model.ReviewSheet
 import com.cray.childcare.shared.ui.AnswerMatcher
@@ -307,6 +309,7 @@ class LockdownOverlayManager(private val context: Context) {
         countdownUntilMs: Long = 0L,
         onCountdownFinished: () -> Unit = {},
         mathRewardMinutes: Int = 0,
+        mathDifficulty: MathDifficulty = MathDifficulty.MEDIUM,
         showMathQuizOption: Boolean = true,
         reviewSheet: ReviewSheet? = null,
         onMathRewardSolved: (solvedEquation: String) -> Unit = {},
@@ -566,9 +569,12 @@ class LockdownOverlayManager(private val context: Context) {
             pinContainer.addView(rowLayout)
         }
 
-        // Optional Math Quiz Reward (1x/day bonus 5-30 min when Time's Up!)
+        // Optional Math Quiz Reward (1x/day bonus 5-30 min when Time's Up — 3 age-suitable questions!)
         if (mathRewardMinutes > 0 && showMathQuizOption) {
-            val (puzzleText, correctAnswer) = generateFunMathPuzzle()
+            val puzzles = MathQuizGenerator.generatePuzzles(mathDifficulty, 3)
+            var currentIndex = 0
+            val solvedList = mutableListOf<String>()
+
             val quizContainer = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
@@ -588,8 +594,16 @@ class LockdownOverlayManager(private val context: Context) {
                 }
             }
 
+            val progressTv = TextView(context).apply {
+                setTextColor(if (isDarkBg) Color.parseColor("#B3E5FC") else Color.parseColor("#6A1B9A"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(4), 0, dp(4), dp(4))
+            }
+            quizContainer.addView(progressTv)
+
             val questionTv = TextView(context).apply {
-                text = "🧮 $puzzleText = ?"
                 setTextColor(if (isDarkBg) Color.parseColor("#FFD54F") else Color.parseColor("#E65100"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
                 typeface = Typeface.DEFAULT_BOLD
@@ -608,9 +622,26 @@ class LockdownOverlayManager(private val context: Context) {
             }
             quizContainer.addView(answerTv)
 
-            fun refreshAnswer() {
-                answerTv.text = if (answerBuilder.isEmpty()) "Tap your answer below" else "$puzzleText = ${answerBuilder}"
+            fun renderCurrentQuestion(feedback: String? = null) {
+                val (pText, _) = puzzles[currentIndex]
+                val dots = (0 until puzzles.size).joinToString(" ") { idx ->
+                    when {
+                        idx < currentIndex -> "✅"
+                        idx == currentIndex -> "🔵"
+                        else -> "⚪"
+                    }
+                }
+                progressTv.text = "$dots  Question ${currentIndex + 1} of ${puzzles.size} • ${mathDifficulty.displayName} (${mathDifficulty.ageRange})"
+                questionTv.text = "🧮 $pText = ?"
+                answerTv.text = feedback ?: if (answerBuilder.isEmpty()) "Tap your answer below" else "$pText = $answerBuilder"
             }
+
+            fun refreshAnswer() {
+                val (pText, _) = puzzles[currentIndex]
+                answerTv.text = if (answerBuilder.isEmpty()) "Tap your answer below" else "$pText = $answerBuilder"
+            }
+
+            renderCurrentQuestion()
 
             val quizRows = listOf(
                 listOf("1", "2", "3", "4", "5"),
@@ -657,22 +688,30 @@ class LockdownOverlayManager(private val context: Context) {
                                     }
                                 }
                                 k.startsWith("✓") -> {
+                                    val (pText, correctAns) = puzzles[currentIndex]
                                     val typed = answerBuilder.toString().toIntOrNull()
-                                    if (typed == correctAnswer) {
-                                        Toast.makeText(
-                                            context,
-                                            "🎉 Great job! +${mathRewardMinutes} min reward unlocked!",
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                        dismiss()
-                                        onMathRewardSolved("$puzzleText = $correctAnswer")
+                                    if (typed == correctAns) {
+                                        solvedList.add("$pText = $correctAns")
+                                        answerBuilder.clear()
+                                        if (currentIndex + 1 < puzzles.size) {
+                                            currentIndex++
+                                            renderCurrentQuestion("✅ Nice! Now Question ${currentIndex + 1} of ${puzzles.size}!")
+                                        } else {
+                                            Toast.makeText(
+                                                context,
+                                                "🎉 All ${puzzles.size} solved! +${mathRewardMinutes} min reward unlocked!",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            dismiss()
+                                            onMathRewardSolved(solvedList.joinToString(", "))
+                                        }
                                     } else {
                                         answerBuilder.clear()
                                         answerTv.text = "Oops! Try again — you can do it! 💪"
                                     }
                                 }
                                 else -> {
-                                    if (answerBuilder.length < 3) {
+                                    if (answerBuilder.length < 4) {
                                         answerBuilder.append(k)
                                         refreshAnswer()
                                     }
@@ -686,11 +725,11 @@ class LockdownOverlayManager(private val context: Context) {
             }
 
             val mathRewardBtn = Button(context).apply {
-                text = "🧮 Solve Math Quiz for +${mathRewardMinutes}m Bonus!"
+                text = "🧮 Solve 3 Math Questions for +${mathRewardMinutes}m Bonus!"
                 setBackgroundColor(Color.parseColor("#FF8F00"))
                 setTextColor(Color.WHITE)
                 typeface = Typeface.DEFAULT_BOLD
-                layoutParams = LinearLayout.LayoutParams(dp(260), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(270), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = dp(10)
                 }
                 setOnClickListener {
@@ -1228,30 +1267,6 @@ class LockdownOverlayManager(private val context: Context) {
         overlayView = null
         isShowing = false
         ChildLockAccessibilityService.isDeviceLocked = false
-    }
-
-    private fun generateFunMathPuzzle(): Pair<String, Int> {
-        val rng = kotlin.random.Random(System.currentTimeMillis())
-        return when (rng.nextInt(3)) {
-            0 -> {
-                // Addition like 11 + 12 = ?
-                val a = rng.nextInt(6, 25)
-                val b = rng.nextInt(5, 25)
-                "$a + $b" to (a + b)
-            }
-            1 -> {
-                // Subtraction like 24 - 9 = ?
-                val a = rng.nextInt(15, 35)
-                val b = rng.nextInt(4, a - 2)
-                "$a - $b" to (a - b)
-            }
-            else -> {
-                // Small multiplication like 4 × 6 = ?
-                val a = rng.nextInt(2, 9)
-                val b = rng.nextInt(2, 9)
-                "$a × $b" to (a * b)
-            }
-        }
     }
 
     private fun dp(value: Int): Int =

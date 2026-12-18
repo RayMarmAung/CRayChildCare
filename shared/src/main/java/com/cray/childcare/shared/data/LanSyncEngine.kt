@@ -43,12 +43,27 @@ data class LanSyncSnapshot(
 data class LanTimeIncrementRequest(
     val childId: String = "",
     val deltaSeconds: Long = 0L,
-    val foregroundPackage: String = ""
-)
+    val foregroundPackage: String = "",
+    val activePackages: List<String> = emptyList()
+) {
+    fun effectivePackages(): List<String> {
+        val raw: List<String>? = activePackages
+        val list = raw.orEmpty().filter { it.isNotBlank() }
+        return if (list.isNotEmpty()) list.distinct()
+        else listOfNotNull(foregroundPackage.takeIf { it.isNotBlank() })
+    }
+}
 
 data class LanChildVoiceReplyRequest(
     val childId: String = "",
     val reply: VoiceAnnouncement = VoiceAnnouncement()
+)
+
+data class LanMathRewardClaimRequest(
+    val childId: String = "",
+    val claimedDate: String = "",
+    val rewardMinutes: Int = 10,
+    val solvedQuestion: String = ""
 )
 
 /**
@@ -188,7 +203,8 @@ class LanSyncEngine(
         onActivityLog: (ActivityLog) -> Unit,
         onPeerAdminSnapshot: (LanSyncSnapshot) -> Unit = {},
         onChildVoiceReply: (LanChildVoiceReplyRequest) -> Unit = {},
-        onDeviceLockAck: (deviceId: String, isLocked: Boolean) -> Unit = { _, _ -> }
+        onDeviceLockAck: (deviceId: String, isLocked: Boolean) -> Unit = { _, _ -> },
+        onMathRewardClaim: (LanMathRewardClaimRequest) -> Unit = {}
     ) {
         stop()
         acquireMulticastLock()
@@ -215,7 +231,9 @@ class LanSyncEngine(
                             onTimeIncrement,
                             onActivityLog,
                             onPeerAdminSnapshot,
-                            onChildVoiceReply
+                            onChildVoiceReply,
+                            onDeviceLockAck,
+                            onMathRewardClaim
                         )
                     }
                 }
@@ -739,6 +757,18 @@ class LanSyncEngine(
         return anyOk
     }
 
+    fun pushMathRewardClaim(familyCode: String, manualHostIp: String, req: LanMathRewardClaimRequest): Boolean {
+        val hosts = getActiveAdminHosts(manualHostIp)
+        if (hosts.isEmpty() || familyCode.isBlank()) return false
+        val path = "/math-reward?code=${familyCode.trim().uppercase()}"
+        val json = gson.toJson(req)
+        var anyOk = false
+        for (hostIp in hosts) {
+            if (postJson(hostIp, path, json)) anyOk = true
+        }
+        return anyOk
+    }
+
     private fun fetchSnapshot(hostIp: String, familyCode: String): LanSyncSnapshot? {
         return try {
             val conn = (URL("http://$hostIp:$HTTP_PORT/sync?code=$familyCode").openConnection() as HttpURLConnection).apply {
@@ -784,7 +814,8 @@ class LanSyncEngine(
         onActivityLog: (ActivityLog) -> Unit,
         onPeerAdminSnapshot: (LanSyncSnapshot) -> Unit = {},
         onChildVoiceReply: (LanChildVoiceReplyRequest) -> Unit = {},
-        onDeviceLockAck: (deviceId: String, isLocked: Boolean) -> Unit = { _, _ -> }
+        onDeviceLockAck: (deviceId: String, isLocked: Boolean) -> Unit = { _, _ -> },
+        onMathRewardClaim: (LanMathRewardClaimRequest) -> Unit = {}
     ) {
         socket.use { s ->
             try {
@@ -869,6 +900,13 @@ class LanSyncEngine(
                         val req = gson.fromJson(body, LanChildVoiceReplyRequest::class.java)
                         if (req != null && req.childId.isNotBlank()) {
                             onChildVoiceReply(req)
+                        }
+                        writeHttpResponse(s, 200, """{"ok":true}""")
+                    }
+                    method == "POST" && route == "/math-reward" -> {
+                        val req = gson.fromJson(body, LanMathRewardClaimRequest::class.java)
+                        if (req != null && req.childId.isNotBlank() && req.claimedDate.isNotBlank()) {
+                            onMathRewardClaim(req)
                         }
                         writeHttpResponse(s, 200, """{"ok":true}""")
                     }

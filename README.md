@@ -101,13 +101,15 @@
 - Bundles open-source **Noto Sans Myanmar (Regular & Bold)** across both `CRayAdmin` (Jetpack Compose typography) and `CRayChild` (overlay `TextView`s with generous line spacing) so **Myanmar Unicode** and other scripts render cleanly even on Honor/Xiaomi devices with custom or Zawgyi system themes.
 - Full UTF-8 byte-length handling across Wi-Fi LAN Sync, Cloud Sync, and Review Sheet answer matching.
 
-### 8. Flexible Sync: Multi-Admin Home Wi-Fi Mode & Cloud Sync
-- **Zero-Config Multi-Admin Home Wi-Fi Only Mode** *(Works completely offline / no external servers)*:
+### 8. Flexible Sync: Built-in VPS Cloud Sync & Multi-Admin Home Wi-Fi Mode
+- **Built-in Cloud Sync (Wi-Fi + 4G/5G Mobile Data — Zero Setup)**:
+  - Pre-configured with a dedicated self-hosted VPS Cloud Sync Relay (`vps-server/server.js`), so both `CRayAdmin` and `CRayChild` sync automatically over **4G/5G Mobile Data and Wi-Fi** right out of the box — just enter the same Family Code.
+  - Includes a single **Wi-Fi Only Mode** toggle in both apps whenever you want to switch to 100% local Home Wi-Fi only (no internet required).
+  - Self-hostable on any Ubuntu/Debian VPS (`vps-server/`) or Cloudflare Worker KV (`cloudflare-worker/`).
+- **Zero-Config Multi-Admin Home Wi-Fi Mode** *(Works completely offline / no external servers)*:
   - **Both Mom's and Dad's phones (or 3+ Admin devices)** can control all children's tablets simultaneously using the same Family Code.
   - Child tablets auto-discover **every active `CRayAdmin`** on Wi-Fi and report heartbeats, live running apps, usage seconds, and voice replies to all of them at once.
   - `CRayAdmin` phones automatically discover each other (`CRayAdmin` ↔ `CRayAdmin`) and sync rules, locks, voice replies, and usage totals peer-to-peer (plus a top-bar **🔄 Refresh** button).
-- **Cloud Sync (Wi-Fi + 4G/5G Mobile Data)**:
-  - Supports **Firebase Realtime Database URL**, **Cloudflare Worker KV** (template included in `cloudflare-worker/`), or **Firebase Cloud Firestore** (`google-services.json`).
 
 ---
 
@@ -118,6 +120,7 @@ CRayChildCare/
 ├── shared/            # Models, LAN/Cloud sync engines, ML Kit + TFLite face matcher, mocking UI, sounds, Unicode fonts, AnswerMatcher
 ├── child-app/         # CRayChild daemon APK (com.cray.childcare.child)
 ├── admin-app/         # CRayAdmin parent control APK (com.cray.childcare.admin)
+├── vps-server/        # Zero-dependency Node.js VPS Cloud Sync Relay + systemd unit
 └── cloudflare-worker/ # Optional Cloudflare Worker + KV sync relay script
 ```
 

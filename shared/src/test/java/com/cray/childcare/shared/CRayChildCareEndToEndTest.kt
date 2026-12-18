@@ -7,6 +7,7 @@ import com.cray.childcare.shared.model.FamilySettings
 import com.cray.childcare.shared.model.LockReason
 import com.cray.childcare.shared.model.LockWallpaper
 import com.cray.childcare.shared.model.ManagedDevice
+import com.cray.childcare.shared.model.MathDifficulty
 import com.cray.childcare.shared.model.MockingStyle
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
@@ -269,14 +270,20 @@ class CRayChildCareEndToEndTest {
                 deviceId = deviceId,
                 remoteForceLock = true,
                 iconHidden = true,
+                uninstallProtected = false,
                 faceRecognitionRequired = false,
                 assignedChildId = childId,
                 assignedChildName = "Emma"
             ).ok
         )
 
-        // 4. Child sends a concurrent heartbeat with stale remoteForceLock = false (MUST NOT overwrite Admin's lock!)
-        val staleHeartbeat = heartbeat1.copy(batteryPercent = 84, remoteForceLock = false, iconHidden = false)
+        // 4. Child sends a concurrent heartbeat with stale remoteForceLock = false (MUST NOT overwrite Admin's lock or uninstallProtected!)
+        val staleHeartbeat = heartbeat1.copy(
+            batteryPercent = 84,
+            remoteForceLock = false,
+            iconHidden = false,
+            uninstallProtected = true
+        )
         assertTrue(engine.patchDeviceHeartbeatFromChild(baseUrl, familyCode, staleHeartbeat).ok)
 
         // 5. Admin updates Lock Screen Text live & locks child; Child simultaneously patches screen time usage!
@@ -284,7 +291,13 @@ class CRayChildCareEndToEndTest {
             engine.putChild(
                 baseUrl,
                 familyCode,
-                initialChild.copy(forceLocked = true, mockingMessage = "Dinner time! Come eat!")
+                initialChild.copy(
+                    forceLocked = true,
+                    mockingMessage = "Dinner time! Come eat!",
+                    bedtimeMessage = "Sleep tight! Bedtime now!",
+                    mathDifficulty = MathDifficulty.HARD,
+                    mathRewardClaimedDate = LocalDate.now().toString()
+                )
             ).ok
         )
         assertTrue(
@@ -327,12 +340,16 @@ class CRayChildCareEndToEndTest {
         assertEquals(84, dev.batteryPercent)
         assertTrue("Admin remoteForceLock MUST stay true after child heartbeat!", dev.remoteForceLock)
         assertTrue("Admin iconHidden MUST stay true after child heartbeat!", dev.iconHidden)
+        assertFalse("Admin uninstallProtected=false MUST survive stale child heartbeat!", dev.uninstallProtected)
         assertFalse("Dedicated tablet mode (faceRecognitionRequired=false) MUST stay false!", dev.faceRecognitionRequired)
         assertEquals(childId, dev.assignedChildId)
 
         assertEquals(1, fetchedChildren.size)
         val child = fetchedChildren.first()
         assertEquals("Dinner time! Come eat!", child.mockingMessage)
+        assertEquals("Sleep tight! Bedtime now!", child.bedtimeMessage)
+        assertEquals(MathDifficulty.HARD, child.mathDifficulty)
+        assertFalse("Claimed math reward today must sync and block 2nd attempt!", child.canClaimMathRewardToday())
         assertTrue("Admin forceLocked MUST stay true after child usage PATCH!", child.forceLocked)
         assertEquals(LockWallpaper.PINK_CHICKS, child.lockWallpaper)
         assertEquals(2700L, child.usedSecondsToday)

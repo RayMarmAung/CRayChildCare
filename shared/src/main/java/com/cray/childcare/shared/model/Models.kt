@@ -78,6 +78,13 @@ enum class RewardMode(val displayName: String) {
     BOTH("Both (Child Chooses)")
 }
 
+enum class MathDifficulty(val displayName: String, val ageRange: String) {
+    EASY("Easy", "Age 5–7"),
+    MEDIUM("Medium", "Age 8–10"),
+    HARD("Hard", "Age 11–13"),
+    EXPERT("Expert", "Age 14+")
+}
+
 data class ReviewSheet(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "Class Review Sheet",
@@ -151,6 +158,7 @@ data class ChildProfile(
     val minutesPerStar: Int = 10,
     val usageResetAtMs: Long = 0L,
     val mockingMessage: String = "Haha! Time's up! Go play outside!",
+    val bedtimeMessage: String = "🌙 Bedtime! Put the tablet away & go brush your teeth! 🪥😴",
     val mockingStyle: MockingStyle = MockingStyle.TONGUE_OUT,
     val lockWallpaper: LockWallpaper = LockWallpaper.PINK_CHICKS,
     val soundEnabled: Boolean = true,
@@ -163,6 +171,7 @@ data class ChildProfile(
     val mathRewardEnabled: Boolean = true,
     val mathRewardMinutes: Int = 10,
     val mathRewardClaimedDate: String = "",
+    val mathDifficulty: MathDifficulty = MathDifficulty.MEDIUM,
     val rewardMode: RewardMode = RewardMode.BOTH,
     val reviewSheet: ReviewSheet? = null,
     val latestVoiceAnnouncement: VoiceAnnouncement? = null,
@@ -177,6 +186,11 @@ data class ChildProfile(
     val dailyAppHistoryMinutes: Map<String, Map<String, Int>> = emptyMap(),
     val lastUpdatedDate: String = LocalDate.now().toString()
 ) {
+    fun effectiveBedtimeMessage(): String {
+        val raw: String? = bedtimeMessage
+        return if (raw.isNullOrBlank()) "🌙 Bedtime! Put the tablet away & go brush your teeth! 🪥😴" else raw
+    }
+
     fun effectivePerAppUsedSecondsToday(): Map<String, Long> {
         val today = LocalDate.now().toString()
         return if (lastUpdatedDate == today) perAppUsedSecondsToday else emptyMap()
@@ -369,6 +383,7 @@ data class ManagedDevice(
     val assignedChildId: String? = null,
     val assignedChildName: String? = null,
     val iconHidden: Boolean = false,
+    val uninstallProtected: Boolean = true,
     val installedApps: List<InstalledAppInfo> = emptyList(),
     val newlyInstalledApps: List<InstalledAppInfo> = emptyList(),
     val mediaVolumePercent: Int = -1,

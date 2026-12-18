@@ -198,6 +198,7 @@ class CloudRestSyncEngine {
         remoteForceLock: Boolean,
         remoteForceLockAtMs: Long = 0L,
         iconHidden: Boolean,
+        uninstallProtected: Boolean = true,
         faceRecognitionRequired: Boolean,
         assignedChildId: String?,
         assignedChildName: String?
@@ -208,6 +209,7 @@ class CloudRestSyncEngine {
             "remoteForceLock" to remoteForceLock,
             "remoteForceLockAtMs" to remoteForceLockAtMs,
             "iconHidden" to iconHidden,
+            "uninstallProtected" to uninstallProtected,
             "faceRecognitionRequired" to faceRecognitionRequired,
             "assignedChildId" to assignedChildId,
             "assignedChildName" to assignedChildName

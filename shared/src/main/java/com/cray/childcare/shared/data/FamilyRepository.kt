@@ -10,8 +10,10 @@ import com.cray.childcare.shared.model.DeviceCommandType
 import com.cray.childcare.shared.model.DeviceRemoteCommand
 import com.cray.childcare.shared.model.FamilySettings
 import com.cray.childcare.shared.model.InstalledAppInfo
+import com.cray.childcare.shared.model.LockPolicyHelper
 import com.cray.childcare.shared.model.LockWallpaper
 import com.cray.childcare.shared.model.ManagedDevice
+import com.cray.childcare.shared.model.MathDifficulty
 import com.cray.childcare.shared.model.MockingStyle
 import com.cray.childcare.shared.model.ReviewSheet
 import com.cray.childcare.shared.model.RewardMode
@@ -68,6 +70,7 @@ class FamilyRepository(
         private const val KEY_FACE_RECOG_REQUIRED = "face_recog_required"
         private const val KEY_ADMIN_HOST_IP = "admin_host_ip"
         private const val KEY_CLOUD_SYNC_URL = "cloud_sync_url"
+        const val FIXED_CLOUD_SYNC_URL = "http://209.74.82.117:8787"
         private const val KEY_WIFI_ONLY_MODE = "wifi_only_mode"
         private const val KEY_LOCAL_CHILDREN = "local_children_json"
         private const val KEY_LOCAL_DEVICES = "local_devices_json"
@@ -102,8 +105,8 @@ class FamilyRepository(
     @Volatile
     private var lastAppliedAdminUpdatedAt: Long = 0L
 
-    /** Offline-resilient buffer of unsent usage seconds per child (childId -> (pendingSec, lastFgPkg)). */
-    private val pendingLanTimeDeltas = ConcurrentHashMap<String, Pair<Long, String>>()
+    /** Offline-resilient buffer of unsent usage seconds per child (childId -> (pendingSec, lastFgPkg, activePkgs)). */
+    private val pendingLanTimeDeltas = ConcurrentHashMap<String, Triple<Long, String, List<String>>>()
 
     private val _lanConnected = MutableStateFlow(false)
     val lanConnected: StateFlow<Boolean> = _lanConnected.asStateFlow()
@@ -184,14 +187,14 @@ class FamilyRepository(
         prefs.edit().putString(KEY_ADMIN_HOST_IP, ip.trim()).apply()
     }
 
-    fun getSavedCloudSyncUrl(): String = prefs.getString(KEY_CLOUD_SYNC_URL, "") ?: ""
+    fun getSavedCloudSyncUrl(): String = FIXED_CLOUD_SYNC_URL
 
     fun saveCloudSyncUrl(url: String) {
-        prefs.edit().putString(KEY_CLOUD_SYNC_URL, cloudRestSync.normalizeBaseUrl(url)).apply()
+        // Cloud Sync URL is fixed to FIXED_CLOUD_SYNC_URL.
     }
 
     fun isWifiOnlyMode(): Boolean {
-        return prefs.getBoolean(KEY_WIFI_ONLY_MODE, getSavedCloudSyncUrl().isBlank())
+        return prefs.getBoolean(KEY_WIFI_ONLY_MODE, false)
     }
 
     fun setWifiOnlyMode(enabled: Boolean) {
@@ -205,7 +208,7 @@ class FamilyRepository(
     }
 
     private fun activeCloudUrl(): String {
-        return if (isWifiOnlyMode()) "" else getSavedCloudSyncUrl()
+        return if (isWifiOnlyMode()) "" else FIXED_CLOUD_SYNC_URL
     }
 
     fun getLocalWifiIp(): String = lanSync.getLocalWifiIpAddress()
@@ -551,6 +554,56 @@ class FamilyRepository(
         }
     }
 
+    fun isMathRewardClaimedLocallyToday(childId: String): Boolean {
+        if (childId.isBlank()) return false
+        val today = LocalDate.now().toString()
+        return prefs.getString("math_reward_claimed_$childId", "") == today
+    }
+
+    fun markMathRewardClaimedLocallyToday(childId: String) {
+        if (childId.isBlank()) return
+        val today = LocalDate.now().toString()
+        prefs.edit().putString("math_reward_claimed_$childId", today).apply()
+    }
+
+    private fun preserveTodayMathClaim(remote: ChildProfile, local: ChildProfile?): ChildProfile {
+        val today = LocalDate.now().toString()
+        if (remote.mathRewardClaimedDate == today) {
+            markMathRewardClaimedLocallyToday(remote.id)
+        }
+        return LockPolicyHelper.preserveTodayMathClaim(
+            remote = remote,
+            local = local,
+            claimedLocallyInPrefs = isMathRewardClaimedLocallyToday(remote.id),
+            today = today
+        )
+    }
+
+    private fun applyIncomingMathRewardClaimOnAdmin(req: LanMathRewardClaimRequest) {
+        if (!isAdminHost) return
+        val existing = _children.value.find { it.id == req.childId } ?: return
+        if (existing.mathRewardClaimedDate == req.claimedDate) return
+        val rewardMins = req.rewardMinutes.coerceIn(5, 30)
+        val updated = existing.copy(
+            bonusMinutesToday = existing.effectiveBonusMinutesToday() + rewardMins,
+            mathRewardClaimedDate = req.claimedDate,
+            forceLocked = false,
+            lastUpdatedDate = req.claimedDate
+        )
+        markMathRewardClaimedLocallyToday(req.childId)
+        _children.value = (_children.value.filterNot { it.id == updated.id } + updated)
+            .sortedBy { it.name.lowercase() }
+        saveLocalChildren()
+        markAdminStateChangedAndBroadcast()
+        val code = getSavedFamilyCode()
+        val cloudUrl = activeCloudUrl()
+        if (cloudUrl.isNotBlank() && code.isNotBlank()) {
+            bgScope.launch {
+                cloudRestSync.putChild(cloudUrl, code, updated)
+            }
+        }
+    }
+
     private fun applyCloudFetchedChildren(remoteChildren: List<ChildProfile>) {
         // Avoid letting an in-flight GET poll overwrite a local save that is still uploading / propagating in KV
         if (isAdminHost && (System.currentTimeMillis() - lastLocalChildSaveAtMs) < 4_500L) {
@@ -560,9 +613,12 @@ class FamilyRepository(
         val merged = remoteChildren.map { rc ->
             val lc = localById[rc.id]
             val (photo, photoTs) = resolveLatestProfilePhoto(lc, rc)
-            rc.copy(
-                profilePhotoBase64 = photo,
-                profilePhotoUpdatedAtMs = photoTs
+            preserveTodayMathClaim(
+                rc.copy(
+                    profilePhotoBase64 = photo,
+                    profilePhotoUpdatedAtMs = photoTs
+                ),
+                lc
             )
         }.sortedBy { it.name.lowercase() }
         _children.value = merged
@@ -588,17 +644,23 @@ class FamilyRepository(
                 val lc = localById[pc.id]
                 val (photo, photoTs) = resolveLatestProfilePhoto(lc, pc)
                 if (lc != null && lc.lastUpdatedDate == pc.lastUpdatedDate) {
-                    pc.copy(
-                        profilePhotoBase64 = photo,
-                        profilePhotoUpdatedAtMs = photoTs,
-                        usedSecondsToday = maxOf(pc.usedSecondsToday, lc.usedSecondsToday),
-                        topAppsSecondsToday = mergeMaxLongMaps(pc.topAppsSecondsToday, lc.topAppsSecondsToday),
-                        perAppUsedSecondsToday = mergeMaxLongMaps(pc.perAppUsedSecondsToday, lc.perAppUsedSecondsToday)
+                    preserveTodayMathClaim(
+                        pc.copy(
+                            profilePhotoBase64 = photo,
+                            profilePhotoUpdatedAtMs = photoTs,
+                            usedSecondsToday = maxOf(pc.usedSecondsToday, lc.usedSecondsToday),
+                            topAppsSecondsToday = mergeMaxLongMaps(pc.topAppsSecondsToday, lc.topAppsSecondsToday),
+                            perAppUsedSecondsToday = mergeMaxLongMaps(pc.perAppUsedSecondsToday, lc.perAppUsedSecondsToday)
+                        ),
+                        lc
                     )
                 } else {
-                    pc.copy(
-                        profilePhotoBase64 = photo,
-                        profilePhotoUpdatedAtMs = photoTs
+                    preserveTodayMathClaim(
+                        pc.copy(
+                            profilePhotoBase64 = photo,
+                            profilePhotoUpdatedAtMs = photoTs
+                        ),
+                        lc
                     )
                 }
             }.sortedBy { it.name.lowercase() }
@@ -730,7 +792,7 @@ class FamilyRepository(
             if (cloudUrl.isNotBlank()) {
                 // Cloud REST Sync over 4G/5G Mobile Data & any Wi-Fi!
                 cloudRestSync.startPolling(
-                    baseUrlProvider = { getSavedCloudSyncUrl() },
+                    baseUrlProvider = { activeCloudUrl() },
                     familyCodeProvider = { getSavedFamilyCode() },
                     onStatusChanged = { connected, msg ->
                         _cloudRestConnected.value = connected
@@ -764,7 +826,7 @@ class FamilyRepository(
                         mergeIncomingDeviceOnAdmin(incoming)
                     },
                     onTimeIncrement = { req ->
-                        applyLocalTimeIncrement(req.childId, req.deltaSeconds, req.foregroundPackage)
+                        applyLocalTimeIncrement(req.childId, req.deltaSeconds, req.foregroundPackage, req.effectivePackages())
                     },
                     onActivityLog = { log ->
                         _logs.value = (listOf(log) + _logs.value).distinctBy { it.id }.take(80)
@@ -778,6 +840,9 @@ class FamilyRepository(
                     },
                     onDeviceLockAck = { devId, locked ->
                         applyInstantDeviceLockAckOnAdmin(devId, locked)
+                    },
+                    onMathRewardClaim = { req ->
+                        applyIncomingMathRewardClaimOnAdmin(req)
                     }
                 )
                 _lanConnected.value = true
@@ -820,12 +885,13 @@ class FamilyRepository(
                         // Preserve this child device's + peer tablets' disk-persisted daily usage slots
                         // so a stale Admin snapshot NEVER erases time already counted on any tablet!
                         val todayStr = LocalDate.now().toString()
+                        val localChildrenById = _children.value.associateBy { it.id }
                         val mergedForChild = snap.children.map { sc ->
                             // Apply Parent's "Reset Today" command immediately before merging local slots!
                             applyChildUsageResetIfNeeded(sc.id, sc.usageResetAtMs)
                             val sharedLocalSec = getSharedUsedSecondsForChildToday(sc.id)
                             val pending = pendingLanTimeDeltas[sc.id]?.first ?: 0L
-                            if (sc.lastUpdatedDate == todayStr) {
+                            val withUsage = if (sc.lastUpdatedDate == todayStr) {
                                 val effectiveSec = maxOf(sc.usedSecondsToday + pending, sharedLocalSec)
                                 sc.copy(usedSecondsToday = effectiveSec)
                             } else if (sharedLocalSec > 0L) {
@@ -833,6 +899,7 @@ class FamilyRepository(
                             } else {
                                 sc
                             }
+                            preserveTodayMathClaim(withUsage, localChildrenById[sc.id])
                         }.sortedBy { it.name.lowercase() }
                         _children.value = mergedForChild
                         _devices.value = snap.devices.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
@@ -903,6 +970,8 @@ class FamilyRepository(
                             ?: "🍽️ Family / Dinner Time! Come join Mom & Dad!",
                         autoBlockNewApps = doc.getBoolean("autoBlockNewApps") ?: false,
                         mockingMessage = doc.getString("mockingMessage") ?: "Haha! Time's up! Go play outside!",
+                        bedtimeMessage = doc.getString("bedtimeMessage")
+                            ?: "🌙 Bedtime! Put the tablet away & go brush your teeth! 🪥😴",
                         mockingStyle = runCatching {
                             MockingStyle.valueOf(doc.getString("mockingStyle") ?: MockingStyle.TONGUE_OUT.name)
                         }.getOrDefault(MockingStyle.TONGUE_OUT),
@@ -920,6 +989,9 @@ class FamilyRepository(
                         mathRewardEnabled = doc.getBoolean("mathRewardEnabled") ?: true,
                         mathRewardMinutes = (doc.getLong("mathRewardMinutes") ?: 10L).toInt(),
                         mathRewardClaimedDate = doc.getString("mathRewardClaimedDate") ?: "",
+                        mathDifficulty = runCatching {
+                            MathDifficulty.valueOf(doc.getString("mathDifficulty") ?: MathDifficulty.MEDIUM.name)
+                        }.getOrDefault(MathDifficulty.MEDIUM),
                         rewardMode = runCatching {
                             RewardMode.valueOf(doc.getString("rewardMode") ?: RewardMode.BOTH.name)
                         }.getOrDefault(RewardMode.BOTH),
@@ -1011,6 +1083,7 @@ class FamilyRepository(
                         assignedChildId = doc.getString("assignedChildId"),
                         assignedChildName = doc.getString("assignedChildName"),
                         iconHidden = doc.getBoolean("iconHidden") ?: false,
+                        uninstallProtected = doc.getBoolean("uninstallProtected") ?: true,
                         installedApps = (doc.get("installedApps") as? List<*>)
                             ?.mapNotNull { item ->
                                 val map = item as? Map<*, *> ?: return@mapNotNull null
@@ -1147,6 +1220,7 @@ class FamilyRepository(
             "familyModeMessage" to child.familyModeMessage,
             "autoBlockNewApps" to child.autoBlockNewApps,
             "mockingMessage" to child.mockingMessage,
+            "bedtimeMessage" to child.effectiveBedtimeMessage(),
             "mockingStyle" to child.mockingStyle.name,
             "lockWallpaper" to child.lockWallpaper.name,
             "soundEnabled" to child.soundEnabled,
@@ -1159,6 +1233,7 @@ class FamilyRepository(
             "mathRewardEnabled" to child.mathRewardEnabled,
             "mathRewardMinutes" to child.mathRewardMinutes,
             "mathRewardClaimedDate" to child.mathRewardClaimedDate,
+            "mathDifficulty" to child.mathDifficulty.name,
             "rewardMode" to child.rewardMode.name,
             "reviewSheet" to child.reviewSheet?.let { rs ->
                 mapOf(
@@ -1225,13 +1300,22 @@ class FamilyRepository(
         deltaSeconds: Long,
         foregroundPackage: String = "",
         windowStartMs: Long = System.currentTimeMillis() - (deltaSeconds * 1000L),
-        windowEndMs: Long = System.currentTimeMillis()
+        windowEndMs: Long = System.currentTimeMillis(),
+        activePackages: List<String> = emptyList()
     ) {
         val code = getSavedFamilyCode()
         if (code.isBlank() || deltaSeconds <= 0L) return
         val today = LocalDate.now().toString()
         val current = _children.value.find { it.id == childId }
-        val safePkgKey = foregroundPackage.replace('.', '_')
+        val resolvedPkgs = activePackages
+            .filter { it.isNotBlank() && !SystemAppFilter.isSystemOrNonUserPackage(it) }
+            .ifEmpty {
+                listOfNotNull(
+                    foregroundPackage.takeIf { it.isNotBlank() && !SystemAppFilter.isSystemOrNonUserPackage(it) }
+                )
+            }
+            .distinct()
+        val primaryPkg = resolvedPkgs.firstOrNull() ?: foregroundPackage
 
         val baseUsed = if (current != null && current.lastUpdatedDate == today) current.usedSecondsToday else 0L
         val newUsedSeconds = baseUsed + deltaSeconds
@@ -1244,7 +1328,7 @@ class FamilyRepository(
             if (!isAdminHost) {
                 recordLocalDeviceUsageRange(childId, windowStartMs, windowEndMs)
             }
-            applyLocalTimeIncrement(childId, deltaSeconds, foregroundPackage)
+            applyLocalTimeIncrement(childId, deltaSeconds, primaryPkg, resolvedPkgs)
             val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 val updatedChild = _children.value.find { it.id == childId }
@@ -1267,13 +1351,14 @@ class FamilyRepository(
             if (!isAdminHost) {
                 val prev = pendingLanTimeDeltas[childId]
                 val totalToSend = (prev?.first ?: 0L) + deltaSeconds
-                val pkgToSend = foregroundPackage.ifBlank { prev?.second.orEmpty() }
-                pendingLanTimeDeltas[childId] = totalToSend to pkgToSend
+                val pkgToSend = primaryPkg.ifBlank { prev?.second.orEmpty() }
+                val pkgsToSend = (resolvedPkgs + prev?.third.orEmpty()).filter { it.isNotBlank() }.distinct()
+                pendingLanTimeDeltas[childId] = Triple(totalToSend, pkgToSend, pkgsToSend)
                 withContext(Dispatchers.IO) {
                     val ok = lanSync.pushTimeIncrement(
                         code,
                         getSavedAdminHostIp(),
-                        LanTimeIncrementRequest(childId, totalToSend, pkgToSend)
+                        LanTimeIncrementRequest(childId, totalToSend, pkgToSend, pkgsToSend)
                     )
                     if (ok) {
                         _lanConnected.value = true
@@ -1288,12 +1373,10 @@ class FamilyRepository(
             .collection("children").document(childId)
 
         if (current != null && current.lastUpdatedDate != today) {
-            val newPerApp = if (foregroundPackage.isNotBlank() && current.perAppLimitsMinutes.containsKey(foregroundPackage)) {
-                mapOf(foregroundPackage to deltaSeconds)
-            } else emptyMap()
-            val newTopApps = if (foregroundPackage.isNotBlank()) {
-                mapOf(foregroundPackage to deltaSeconds)
-            } else emptyMap()
+            val newPerApp = resolvedPkgs
+                .filter { current.perAppLimitsMinutes.containsKey(it) }
+                .associateWith { deltaSeconds }
+            val newTopApps = resolvedPkgs.associateWith { deltaSeconds }
             val history = current.dailyHistoryMinutes.toMutableMap().apply { put(today, (deltaSeconds / 60L).toInt()) }
             docRef.set(
                 mapOf(
@@ -1312,43 +1395,64 @@ class FamilyRepository(
                 "dailyHistoryMinutes.$today" to newUsedMinutes,
                 "lastUpdatedDate" to today
             )
-            if (foregroundPackage.isNotBlank() && !SystemAppFilter.isSystemOrNonUserPackage(foregroundPackage)) {
-                // Use FieldPath-safe map merge for package names containing dots
+            if (resolvedPkgs.isNotEmpty()) {
                 val nextTop = (current?.effectiveTopAppsSecondsToday() ?: emptyMap()).toMutableMap()
-                nextTop[foregroundPackage] = (nextTop[foregroundPackage] ?: 0L) + deltaSeconds
+                val nextPerApp = (current?.effectivePerAppUsedSecondsToday() ?: emptyMap()).toMutableMap()
+                var perAppChanged = false
+                for (pkg in resolvedPkgs) {
+                    nextTop[pkg] = (nextTop[pkg] ?: 0L) + deltaSeconds
+                    if (current?.perAppLimitsMinutes?.containsKey(pkg) == true) {
+                        nextPerApp[pkg] = (nextPerApp[pkg] ?: 0L) + deltaSeconds
+                        perAppChanged = true
+                    }
+                }
                 updates["topAppsSecondsToday"] = nextTop
-
-                if (current?.perAppLimitsMinutes?.containsKey(foregroundPackage) == true) {
-                    val nextPerApp = current.effectivePerAppUsedSecondsToday().toMutableMap()
-                    nextPerApp[foregroundPackage] = (nextPerApp[foregroundPackage] ?: 0L) + deltaSeconds
+                if (perAppChanged) {
                     updates["perAppUsedSecondsToday"] = nextPerApp
                 }
             }
-            // Note: safePkgKey kept for reference; map merge handles dots cleanly
-            val _ignore = safePkgKey
             docRef.set(updates, SetOptions.merge()).await()
         }
     }
 
     suspend fun claimMathReward(child: ChildProfile, solvedQuestion: String) {
-        if (!child.canClaimMathRewardToday()) return
+        val fresh = _children.value.find { it.id == child.id } ?: child
+        if (!fresh.canClaimMathRewardToday() || isMathRewardClaimedLocallyToday(fresh.id)) return
         val today = LocalDate.now().toString()
-        val rewardMins = child.mathRewardMinutes.coerceIn(5, 30)
-        val updated = child.copy(
-            bonusMinutesToday = child.effectiveBonusMinutesToday() + rewardMins,
+        val rewardMins = fresh.mathRewardMinutes.coerceIn(5, 30)
+        markMathRewardClaimedLocallyToday(fresh.id)
+        val updated = fresh.copy(
+            bonusMinutesToday = fresh.effectiveBonusMinutesToday() + rewardMins,
             mathRewardClaimedDate = today,
             forceLocked = false,
             lastUpdatedDate = today
         )
         saveChild(updated)
+        if (!isAdminHost && firestore == null) {
+            val code = getSavedFamilyCode()
+            if (code.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    lanSync.pushMathRewardClaim(
+                        familyCode = code,
+                        manualHostIp = getSavedAdminHostIp(),
+                        req = LanMathRewardClaimRequest(
+                            childId = fresh.id,
+                            claimedDate = today,
+                            rewardMinutes = rewardMins,
+                            solvedQuestion = solvedQuestion
+                        )
+                    )
+                }
+            }
+        }
         logActivity(
             ActivityLog(
-                childId = child.id,
-                childName = child.name,
+                childId = fresh.id,
+                childName = fresh.name,
                 deviceId = getOrCreateDeviceId(),
                 deviceName = getSavedDeviceName(),
                 eventType = ActivityEventType.MATH_REWARD_EARNED,
-                message = "🎉 ${child.name} solved ($solvedQuestion) and earned +${rewardMins}m reward!"
+                message = "🎉 ${fresh.name} solved ($solvedQuestion) and earned +${rewardMins}m reward!"
             )
         )
     }
@@ -1422,6 +1526,7 @@ class FamilyRepository(
                             remoteForceLock = locked,
                             remoteForceLockAtMs = lockTs,
                             iconHidden = d.iconHidden,
+                            uninstallProtected = d.uninstallProtected,
                             faceRecognitionRequired = d.faceRecognitionRequired,
                             assignedChildId = d.assignedChildId,
                             assignedChildName = d.assignedChildName
@@ -1496,6 +1601,7 @@ class FamilyRepository(
                     remoteForceLock = existing.remoteForceLock,
                     remoteForceLockAtMs = existing.remoteForceLockAtMs,
                     iconHidden = existing.iconHidden,
+                    uninstallProtected = existing.uninstallProtected,
                     faceRecognitionRequired = existing.faceRecognitionRequired,
                     assignedChildId = existing.assignedChildId,
                     assignedChildName = existing.assignedChildName
@@ -1515,6 +1621,7 @@ class FamilyRepository(
                             remoteForceLock = toSave.remoteForceLock,
                             remoteForceLockAtMs = toSave.remoteForceLockAtMs,
                             iconHidden = toSave.iconHidden,
+                            uninstallProtected = toSave.uninstallProtected,
                             faceRecognitionRequired = toSave.faceRecognitionRequired,
                             assignedChildId = toSave.assignedChildId,
                             assignedChildName = toSave.assignedChildName
@@ -1555,6 +1662,7 @@ class FamilyRepository(
             "assignedChildId" to device.assignedChildId,
             "assignedChildName" to device.assignedChildName,
             "iconHidden" to device.iconHidden,
+            "uninstallProtected" to device.uninstallProtected,
             "installedApps" to device.installedApps.map {
                 mapOf("packageName" to it.packageName, "appName" to it.appName)
             }
@@ -1726,6 +1834,7 @@ class FamilyRepository(
                 remoteForceLock = existing.remoteForceLock,
                 remoteForceLockAtMs = existing.remoteForceLockAtMs,
                 iconHidden = existing.iconHidden,
+                uninstallProtected = existing.uninstallProtected,
                 faceRecognitionRequired = existing.faceRecognitionRequired,
                 assignedChildId = existing.assignedChildId,
                 assignedChildName = existing.assignedChildName,
@@ -1849,8 +1958,8 @@ class FamilyRepository(
     private fun flushPendingLanTimeDeltas(familyCode: String) {
         if (isAdminHost || familyCode.isBlank() || pendingLanTimeDeltas.isEmpty()) return
         val snapshotEntries = pendingLanTimeDeltas.entries.toList()
-        for ((childId, pair) in snapshotEntries) {
-            val (sec, pkg) = pair
+        for ((childId, triple) in snapshotEntries) {
+            val (sec, pkg, pkgs) = triple
             if (sec <= 0L) {
                 pendingLanTimeDeltas.remove(childId)
                 continue
@@ -1858,7 +1967,7 @@ class FamilyRepository(
             val ok = lanSync.pushTimeIncrement(
                 familyCode,
                 getSavedAdminHostIp(),
-                LanTimeIncrementRequest(childId, sec, pkg)
+                LanTimeIncrementRequest(childId, sec, pkg, pkgs)
             )
             if (ok) {
                 pendingLanTimeDeltas.remove(childId)
@@ -1866,51 +1975,27 @@ class FamilyRepository(
         }
     }
 
-    private fun applyLocalTimeIncrement(childId: String, deltaSeconds: Long, foregroundPackage: String) {
+    private fun applyLocalTimeIncrement(
+        childId: String,
+        deltaSeconds: Long,
+        foregroundPackage: String,
+        activePackages: List<String> = emptyList()
+    ) {
         val today = LocalDate.now().toString()
         val current = _children.value.find { it.id == childId } ?: return
-        val baseUsed = if (current.lastUpdatedDate == today) current.usedSecondsToday else 0L
         // On Admin, if child devices are reporting exact 5-second slot bitsets, let
         // recalculateSharedChildTotalsFromDevices() be the single source of truth for usedSecondsToday
         // so simultaneous use on 2 tablets is NEVER double-counted by /time deltas!
         val hasSlotTrackingOnAdmin = isAdminHost && _devices.value.any {
             it.dailyUsageDate == today && !it.dailySlotBitsByChild[childId].isNullOrBlank()
         }
-        val newUsedSeconds = if (hasSlotTrackingOnAdmin) baseUsed else baseUsed + deltaSeconds
-        val newUsedMinutes = (newUsedSeconds / 60L).toInt()
-        val baseBonus = if (current.lastUpdatedDate == today) current.bonusMinutesToday else 0
-        val basePerApp = current.effectivePerAppUsedSecondsToday().toMutableMap()
-        val baseTopApps = current.effectiveTopAppsSecondsToday().toMutableMap()
-        if (foregroundPackage.isNotBlank() && !SystemAppFilter.isSystemOrNonUserPackage(foregroundPackage)) {
-            baseTopApps[foregroundPackage] = (baseTopApps[foregroundPackage] ?: 0L) + deltaSeconds
-            if (current.perAppLimitsMinutes.containsKey(foregroundPackage)) {
-                basePerApp[foregroundPackage] = (basePerApp[foregroundPackage] ?: 0L) + deltaSeconds
-            }
-        }
-        val history = current.dailyHistoryMinutes.toMutableMap()
-        history[today] = newUsedMinutes
-        val trimmedHistory = history.entries.sortedByDescending { it.key }.take(365).associate { it.key to it.value }
-
-        // Keep per-day app usage minutes (top 8 apps/day, up to 365 days) for Weekly/Monthly/Yearly Pie Charts!
-        val appHistory = (current.dailyAppHistoryMinutes ?: emptyMap()).toMutableMap()
-        val todayAppMins = baseTopApps.entries
-            .filter { it.value >= 60L }
-            .sortedByDescending { it.value }
-            .take(8)
-            .associate { it.key to (it.value / 60L).toInt() }
-        if (todayAppMins.isNotEmpty()) {
-            appHistory[today] = todayAppMins
-        }
-        val trimmedAppHistory = appHistory.entries.sortedByDescending { it.key }.take(365).associate { it.key to it.value }
-
-        val updated = current.copy(
-            usedSecondsToday = newUsedSeconds,
-            bonusMinutesToday = baseBonus,
-            perAppUsedSecondsToday = basePerApp,
-            topAppsSecondsToday = baseTopApps,
-            dailyHistoryMinutes = trimmedHistory,
-            dailyAppHistoryMinutes = trimmedAppHistory,
-            lastUpdatedDate = today
+        val pkgs = activePackages.ifEmpty { listOfNotNull(foregroundPackage.takeIf { it.isNotBlank() }) }
+        val updated = LockPolicyHelper.applyMultiAppUsageIncrement(
+            current = current,
+            deltaSeconds = deltaSeconds,
+            activePackages = pkgs,
+            today = today,
+            skipTotalUsedIncrement = hasSlotTrackingOnAdmin
         )
         val list = _children.value.filterNot { it.id == updated.id } + updated
         _children.value = list.sortedBy { it.name.lowercase() }

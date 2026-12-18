@@ -127,7 +127,6 @@ private fun ChildDaemonSetupRoot() {
     var familyCodeInput by remember { mutableStateOf(repository.getSavedFamilyCode()) }
     var deviceNameInput by remember { mutableStateOf(repository.getSavedDeviceName()) }
     var adminIpInput by remember { mutableStateOf(repository.getSavedAdminHostIp()) }
-    var cloudUrlInput by remember { mutableStateOf(repository.getSavedCloudSyncUrl()) }
     var wifiOnlyMode by remember { mutableStateOf(repository.isWifiOnlyMode()) }
     var faceRecogRequired by remember { mutableStateOf(repository.getLocalFaceRecognitionRequired()) }
     var isPaired by remember { mutableStateOf(repository.getSavedFamilyCode().isNotBlank()) }
@@ -319,7 +318,7 @@ private fun ChildDaemonSetupRoot() {
                             isPaired ->
                                 "Sync Status: $syncStatusMessage"
                             else ->
-                                "Enter Family Code from CRayAdmin (works on same Wi-Fi, or add Cloud Sync URL for 4G/5G Mobile Data)."
+                                "Enter Family Code from CRayAdmin (works on 4G/5G Mobile Data & Home Wi-Fi)."
                         },
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -365,7 +364,7 @@ private fun ChildDaemonSetupRoot() {
                                     text = if (wifiOnlyMode) {
                                         "ON — Connects directly to CRayAdmin on Home Wi-Fi (no cloud needed)"
                                     } else {
-                                        "OFF — Uses Cloud Sync URL for 4G/5G Mobile Data"
+                                        "OFF — Syncs automatically over 4G/5G Mobile Data & Wi-Fi"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -376,17 +375,11 @@ private fun ChildDaemonSetupRoot() {
                                 onCheckedChange = {
                                     wifiOnlyMode = it
                                     repository.setWifiOnlyMode(it)
+                                    val savedCode = repository.getSavedFamilyCode()
+                                    if (isPaired && savedCode.isNotBlank()) {
+                                        repository.startListening(savedCode)
+                                    }
                                 }
-                            )
-                        }
-                        if (!wifiOnlyMode) {
-                            OutlinedTextField(
-                                value = cloudUrlInput,
-                                onValueChange = { cloudUrlInput = it.trim() },
-                                label = { Text("Cloud Sync URL (For Mobile Data / Internet)") },
-                                placeholder = { Text("https://your-app-default-rtdb.firebaseio.com") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
                             )
                         }
                         OutlinedTextField(
@@ -434,7 +427,6 @@ private fun ChildDaemonSetupRoot() {
                             repository.saveDeviceName(deviceNameInput.ifBlank { "Child Device" })
                             repository.saveAdminHostIp(adminIpInput)
                             repository.setWifiOnlyMode(wifiOnlyMode)
-                            repository.saveCloudSyncUrl(cloudUrlInput)
                             isPaired = true
                             scope.launch {
                                 repository.startListening(code)
