@@ -179,6 +179,7 @@ data class ChildProfile(
     val faceEmbeddings: List<List<Float>> = emptyList(),
     val blockedPackages: List<String> = emptyList(),
     val allowedPackages: List<String> = emptyList(),
+    val countedPackages: List<String> = emptyList(),
     val perAppLimitsMinutes: Map<String, Int> = emptyMap(),
     val perAppUsedSecondsToday: Map<String, Long> = emptyMap(),
     val topAppsSecondsToday: Map<String, Long> = emptyMap(),
@@ -199,6 +200,26 @@ data class ChildProfile(
     fun effectiveTopAppsSecondsToday(): Map<String, Long> {
         val today = LocalDate.now().toString()
         return if (lastUpdatedDate == today) topAppsSecondsToday else emptyMap()
+    }
+
+    fun effectiveCountedPackages(): List<String> {
+        val raw: List<String>? = countedPackages
+        return raw ?: emptyList()
+    }
+
+    /**
+     * Returns true if [pkg] should count toward Shared Today screen time and break timers.
+     * - Free / Study apps (allowedPackages) never count.
+     * - If the parent explicitly selected Counted Apps (countedPackages is non-empty),
+     *   ONLY those selected APKs (plus any per-app time-limited APKs) count!
+     * - Otherwise (default when countedPackages is empty), all normal non-Free user apps count.
+     */
+    fun shouldCountPackage(pkg: String): Boolean {
+        if (pkg.isBlank()) return false
+        if (allowedPackages.contains(pkg)) return false
+        val explicit = effectiveCountedPackages()
+        if (explicit.isEmpty()) return true
+        return explicit.contains(pkg) || perAppLimitsMinutes.containsKey(pkg)
     }
 
     fun isAppOverLimit(packageName: String): Boolean {
@@ -354,7 +375,8 @@ enum class DeviceCommandType {
     VOLUME_DOWN,
     VOLUME_MUTE,
     SHOW_MESSAGE,
-    RING_DEVICE
+    RING_DEVICE,
+    UNLOCK_NOW
 }
 
 data class DeviceRemoteCommand(

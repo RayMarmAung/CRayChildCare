@@ -1105,6 +1105,7 @@ private fun AdminAppRoot() {
                                 DeviceCommandType.VOLUME_MUTE -> "Muted ${device.deviceName}"
                                 DeviceCommandType.SHOW_MESSAGE -> "Message sent to ${device.deviceName}!"
                                 DeviceCommandType.RING_DEVICE -> "🔔 Ringing ${device.deviceName} (even if muted)!"
+                                DeviceCommandType.UNLOCK_NOW -> "Unlocked ${device.deviceName} (15m override)"
                                 DeviceCommandType.NONE -> ""
                             }
                             if (label.isNotBlank()) {
@@ -1241,12 +1242,13 @@ private fun AdminAppRoot() {
             child = child,
             installedAppsFromDevices = allDeviceApps,
             onDismiss = { managingAppsChild = null },
-            onSave = { blocked, allowed, limits ->
+            onSave = { blocked, allowed, counted, limits ->
                 scope.launch {
                     repository.saveChild(
                         child.copy(
                             blockedPackages = blocked,
                             allowedPackages = allowed,
+                            countedPackages = counted,
                             perAppLimitsMinutes = limits
                         )
                     )
@@ -4277,14 +4279,17 @@ private fun CompactAppRuleRow(
     app: InstalledAppInfo,
     isBlocked: Boolean,
     isAllowed: Boolean,
+    isCounted: Boolean,
     limitMin: Int?,
     onToggleBlock: () -> Unit,
+    onToggleCounted: () -> Unit,
     onCycleLimit: () -> Unit,
     onToggleAllowed: () -> Unit
 ) {
     val bgColor = when {
         isBlocked -> Color(0xFFFFEBEE)
         limitMin != null -> Color(0xFFFFF8E1)
+        isCounted -> Color(0xFFE3F2FD)
         isAllowed -> Color(0xFFE8F5E9)
         else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
     }
@@ -4296,7 +4301,7 @@ private fun CompactAppRuleRow(
             .background(bgColor)
             .padding(horizontal = 8.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -4307,6 +4312,7 @@ private fun CompactAppRuleRow(
                 overflow = TextOverflow.Ellipsis,
                 color = when {
                     isBlocked -> Color(0xFFC62828)
+                    isCounted -> Color(0xFF1565C0)
                     isAllowed -> Color(0xFF2E7D32)
                     else -> MaterialTheme.colorScheme.onSurface
                 }
@@ -4320,7 +4326,28 @@ private fun CompactAppRuleRow(
             )
         }
 
-        // Compact 1-row rule chips: Block | Limit | Free
+        // Compact 1-row rule chips: Count | Block | Limit | Free
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (isCounted) Color(0xFF1565C0) else Color.Transparent)
+                .border(
+                    1.dp,
+                    if (isCounted) Color(0xFF1565C0) else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                    RoundedCornerShape(6.dp)
+                )
+                .clickable(onClick = onToggleCounted)
+                .padding(horizontal = 5.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = if (isCounted) "Count ✓" else "Count",
+                fontSize = 10.sp,
+                fontWeight = if (isCounted) FontWeight.Bold else FontWeight.Medium,
+                color = if (isCounted) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(6.dp))
@@ -4331,10 +4358,10 @@ private fun CompactAppRuleRow(
                     RoundedCornerShape(6.dp)
                 )
                 .clickable(onClick = onToggleBlock)
-                .padding(horizontal = 6.dp, vertical = 4.dp)
+                .padding(horizontal = 5.dp, vertical = 4.dp)
         ) {
             Text(
-                text = if (isBlocked) "Blocked" else "Block",
+                text = if (isBlocked) "Blk" else "Block",
                 fontSize = 10.sp,
                 fontWeight = if (isBlocked) FontWeight.Bold else FontWeight.Medium,
                 color = if (isBlocked) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -4352,7 +4379,7 @@ private fun CompactAppRuleRow(
                     RoundedCornerShape(6.dp)
                 )
                 .clickable(onClick = onCycleLimit)
-                .padding(horizontal = 6.dp, vertical = 4.dp)
+                .padding(horizontal = 5.dp, vertical = 4.dp)
         ) {
             Text(
                 text = if (limitMin != null) "${limitMin}m" else "Limit",
@@ -4373,7 +4400,7 @@ private fun CompactAppRuleRow(
                     RoundedCornerShape(6.dp)
                 )
                 .clickable(onClick = onToggleAllowed)
-                .padding(horizontal = 6.dp, vertical = 4.dp)
+                .padding(horizontal = 5.dp, vertical = 4.dp)
         ) {
             Text(
                 text = if (isAllowed) "Free ✓" else "Free",
@@ -4391,18 +4418,23 @@ private fun BlockedAppsDialog(
     child: ChildProfile,
     installedAppsFromDevices: List<InstalledAppInfo>,
     onDismiss: () -> Unit,
-    onSave: (blocked: List<String>, allowed: List<String>, perAppLimits: Map<String, Int>) -> Unit
+    onSave: (blocked: List<String>, allowed: List<String>, counted: List<String>, perAppLimits: Map<String, Int>) -> Unit
 ) {
     var blockedSet by remember { mutableStateOf(child.blockedPackages.toSet()) }
     var allowedSet by remember { mutableStateOf(child.allowedPackages.toSet()) }
+    var countedSet by remember { mutableStateOf(child.effectiveCountedPackages().toSet()) }
     var limitsMap by remember { mutableStateOf(child.perAppLimitsMinutes.toMap()) }
     var searchQuery by remember { mutableStateOf("") }
     var customPkgInput by remember { mutableStateOf("") }
 
     val hasInitialRules = remember {
-        child.blockedPackages.isNotEmpty() || child.perAppLimitsMinutes.isNotEmpty() || child.allowedPackages.isNotEmpty()
+        child.blockedPackages.isNotEmpty() ||
+            child.perAppLimitsMinutes.isNotEmpty() ||
+            child.allowedPackages.isNotEmpty() ||
+            child.effectiveCountedPackages().isNotEmpty()
     }
     var customApkExpanded by remember { mutableStateOf(false) }
+    var countedExpanded by remember { mutableStateOf(true) }
     var blockedExpanded by remember { mutableStateOf(true) }
     var limitedExpanded by remember { mutableStateOf(true) }
     var allowedExpanded by remember { mutableStateOf(true) }
@@ -4410,13 +4442,13 @@ private fun BlockedAppsDialog(
 
     val limitSteps = remember { listOf(15, 20, 30, 45, 60) }
 
-    val allKnownApps = remember(installedAppsFromDevices, blockedSet, allowedSet, limitsMap) {
+    val allKnownApps = remember(installedAppsFromDevices, blockedSet, allowedSet, countedSet, limitsMap) {
         val map = LinkedHashMap<String, InstalledAppInfo>()
         installedAppsFromDevices.forEach { map[it.packageName] = it }
         POPULAR_APP_PRESETS.forEach { preset ->
             if (!map.containsKey(preset.packageName)) map[preset.packageName] = preset
         }
-        (blockedSet + allowedSet + limitsMap.keys).forEach { pkg ->
+        (blockedSet + allowedSet + countedSet + limitsMap.keys).forEach { pkg ->
             if (!map.containsKey(pkg)) map[pkg] = InstalledAppInfo(pkg, pkg.substringAfterLast('.'))
         }
         map.values.sortedBy { it.appName.lowercase() }
@@ -4431,6 +4463,9 @@ private fun BlockedAppsDialog(
         }
     }
 
+    val countedApps = remember(filteredApps, countedSet, blockedSet, allowedSet) {
+        filteredApps.filter { !blockedSet.contains(it.packageName) && !allowedSet.contains(it.packageName) && countedSet.contains(it.packageName) }
+    }
     val blockedApps = remember(filteredApps, blockedSet) {
         filteredApps.filter { blockedSet.contains(it.packageName) }
     }
@@ -4442,9 +4477,12 @@ private fun BlockedAppsDialog(
             !blockedSet.contains(it.packageName) && !limitsMap.containsKey(it.packageName) && allowedSet.contains(it.packageName)
         }
     }
-    val otherApps = remember(filteredApps, blockedSet, limitsMap, allowedSet) {
+    val otherApps = remember(filteredApps, blockedSet, limitsMap, allowedSet, countedSet) {
         filteredApps.filter {
-            !blockedSet.contains(it.packageName) && !limitsMap.containsKey(it.packageName) && !allowedSet.contains(it.packageName)
+            !blockedSet.contains(it.packageName) &&
+                !limitsMap.containsKey(it.packageName) &&
+                !allowedSet.contains(it.packageName) &&
+                !countedSet.contains(it.packageName)
         }
     }
 
@@ -4452,11 +4490,13 @@ private fun BlockedAppsDialog(
         val pkg = app.packageName
         val isBlocked = blockedSet.contains(pkg)
         val isAllowed = allowedSet.contains(pkg)
+        val isCounted = countedSet.contains(pkg)
         val limitMin = limitsMap[pkg]
         CompactAppRuleRow(
             app = app,
             isBlocked = isBlocked,
             isAllowed = isAllowed,
+            isCounted = isCounted,
             limitMin = limitMin,
             onToggleBlock = {
                 if (isBlocked) {
@@ -4464,7 +4504,17 @@ private fun BlockedAppsDialog(
                 } else {
                     blockedSet = blockedSet + pkg
                     allowedSet = allowedSet - pkg
+                    countedSet = countedSet - pkg
                     limitsMap = limitsMap - pkg
+                }
+            },
+            onToggleCounted = {
+                if (isCounted) {
+                    countedSet = countedSet - pkg
+                } else {
+                    countedSet = countedSet + pkg
+                    blockedSet = blockedSet - pkg
+                    allowedSet = allowedSet - pkg
                 }
             },
             onCycleLimit = {
@@ -4483,6 +4533,7 @@ private fun BlockedAppsDialog(
                 } else {
                     allowedSet = allowedSet + pkg
                     blockedSet = blockedSet - pkg
+                    countedSet = countedSet - pkg
                     limitsMap = limitsMap - pkg
                 }
             }
@@ -4501,7 +4552,7 @@ private fun BlockedAppsDialog(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    "${blockedSet.size} blocked • ${limitsMap.size} limited • ${allowedSet.size} Free/Study",
+                    "${countedSet.size} counted • ${blockedSet.size} blocked • ${limitsMap.size} limited • ${allowedSet.size} Free",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -4517,14 +4568,14 @@ private fun BlockedAppsDialog(
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    label = { Text("Search apps or package", style = MaterialTheme.typography.labelSmall) },
+                    label = { Text("Search ${installedAppsFromDevices.size} child APKs or presets", style = MaterialTheme.typography.labelSmall) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
 
                 EditSectionGroupBox(
                     title = "➕ Add Custom APK Package",
-                    subtitle = "Manually block by package name",
+                    subtitle = "Manually add package to Count or Block",
                     expanded = customApkExpanded,
                     onToggleExpand = { customApkExpanded = !customApkExpanded }
                 ) {
@@ -4544,14 +4595,31 @@ private fun BlockedAppsDialog(
                             onClick = {
                                 val pkg = customPkgInput.trim()
                                 if (pkg.contains('.')) {
+                                    countedSet = countedSet + pkg
+                                    blockedSet = blockedSet - pkg
+                                    allowedSet = allowedSet - pkg
+                                    customPkgInput = ""
+                                    countedExpanded = true
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(40.dp)
+                        ) {
+                            Text("Count", style = MaterialTheme.typography.labelSmall)
+                        }
+                        Button(
+                            onClick = {
+                                val pkg = customPkgInput.trim()
+                                if (pkg.contains('.')) {
                                     blockedSet = blockedSet + pkg
                                     allowedSet = allowedSet - pkg
+                                    countedSet = countedSet - pkg
                                     limitsMap = limitsMap - pkg
                                     customPkgInput = ""
                                     blockedExpanded = true
                                 }
                             },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             modifier = Modifier.height(40.dp)
                         ) {
                             Text("Block", style = MaterialTheme.typography.labelSmall)
@@ -4563,6 +4631,29 @@ private fun BlockedAppsDialog(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    item(key = "section_counted") {
+                        EditSectionGroupBox(
+                            title = "📊 Counted Apps (${countedApps.size})",
+                            subtitle = if (countedSet.isNotEmpty()) {
+                                "Only these ${countedSet.size} app(s) (+ limited) count toward Shared Today"
+                            } else {
+                                "None selected — counting all non-Free apps by default"
+                            },
+                            expanded = isSearching || (countedApps.isNotEmpty() && countedExpanded),
+                            onToggleExpand = { countedExpanded = !countedExpanded }
+                        ) {
+                            if (countedApps.isEmpty()) {
+                                Text(
+                                    "Tap 'Count' on specific child APKs below to count ONLY those apps toward Shared Today.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                countedApps.forEach { app -> renderAppRow(app) }
+                            }
+                        }
+                    }
+
                     if (blockedApps.isNotEmpty()) {
                         item(key = "section_blocked") {
                             EditSectionGroupBox(
@@ -4604,8 +4695,8 @@ private fun BlockedAppsDialog(
 
                     item(key = "section_other_header") {
                         EditSectionGroupBox(
-                            title = "📱 All Other Apps (${otherApps.size})",
-                            subtitle = "Tap to browse & assign Block / Limit / Free",
+                            title = "📱 Child APKs & Other Apps (${otherApps.size})",
+                            subtitle = "Tap Count / Block / Limit / Free on any APK",
                             expanded = isSearching || otherExpanded,
                             onToggleExpand = { otherExpanded = !otherExpanded }
                         ) {
@@ -4624,7 +4715,7 @@ private fun BlockedAppsDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(blockedSet.toList(), allowedSet.toList(), limitsMap) }) {
+            Button(onClick = { onSave(blockedSet.toList(), allowedSet.toList(), countedSet.toList(), limitsMap) }) {
                 Text("Save & Sync")
             }
         },

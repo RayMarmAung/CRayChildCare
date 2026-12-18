@@ -389,7 +389,7 @@ class ScreenTimeMonitorService : LifecycleService() {
                     "UNLOCK_DEV" -> if (targetId == "ALL" || targetId == deviceId) {
                         instantLockDecision = false
                         instantLockDecisionUntilMs = System.currentTimeMillis() + 4_500L
-                        parentOverrideUntilMs = System.currentTimeMillis() + 5 * 60_000L
+                        parentOverrideUntilMs = System.currentTimeMillis() + 15 * 60_000L
                         lastRemoteDeviceLocked = false
                         lastChildForceLocked = false
                         clearActiveShortBreak()
@@ -1015,21 +1015,41 @@ class ScreenTimeMonitorService : LifecycleService() {
             return
         }
 
-        // Exclusive / Free Study App Check (e.g., Microsoft Teams, WPS Office, Zoom):
-        // Do NOT count usage time or break time when ONLY Free/Study apps are active!
-        // (If a game or YouTube is open alongside in Split-Screen/PiP, time still counts.)
+        // Exclusive / Free Study App OR Explicit Counted-Apps Whitelist Check:
+        // - Free / Study apps (allowedPackages) never count.
+        // - If the parent selected specific Counted Apps (countedPackages is non-empty),
+        //   ONLY those selected APKs (plus any per-app time-limited APKs) count toward Shared Today!
         val isPureStudyAppActive = fgPkg.isNotBlank() &&
             matchedChild.allowedPackages.contains(fgPkg) &&
             activePkgs.all { matchedChild.allowedPackages.contains(it) }
 
-        if (isPureStudyAppActive) {
-            val studyLabel = resolveFriendlyAppName(fgPkg).substringBefore(" (")
+        val countedPkgs = activePkgs.filter { matchedChild.shouldCountPackage(it) }
+
+        if (countedPkgs.isEmpty()) {
+            val appLabel = resolveFriendlyAppName(fgPkg).substringBefore(" (")
+            val pauseNote = if (isPureStudyAppActive) {
+                "Free / Study app ($appLabel) — time paused!"
+            } else {
+                "Not in Counted Apps ($appLabel) — time paused"
+            }
             _status.value = _status.value.copy(
                 lastDetectedChildName = matchedChild.name,
                 lastConfidence = confidence,
                 lastCheckTimestamp = now,
-                statusNote = "Free / Study app ($studyLabel) — time paused!"
+                statusNote = pauseNote
             )
+            // Still enforce Bedtime / Time's Up / Remote Lock even when time is paused
+            val todayKey = java.time.LocalDate.now().toString()
+            val freshChild = repository.children.value.find { it.id == matchedChild.id } ?: matchedChild
+            val sharedPeersSec = repository.getSharedUsedSecondsForChildToday(matchedChild.id)
+            val effectiveUsed = maxOf(freshChild.effectiveUsedSecondsToday(), sharedPeersSec)
+            val updatedChild = freshChild.copy(
+                usedSecondsToday = effectiveUsed,
+                lastUpdatedDate = todayKey
+            )
+            if (updatedChild.shouldLockNow() && now > parentOverrideUntilMs) {
+                triggerLockdown(updatedChild, updatedChild.currentLockReason())
+            }
             return
         }
 
@@ -1041,11 +1061,8 @@ class ScreenTimeMonitorService : LifecycleService() {
         )
 
         // Increment child's shared time pool + 7-day history + top apps + per-app usage
-        // Credits ALL simultaneously visible non-study apps (e.g. YouTube + Game in Split-Screen/PiP)
+        // Credits ALL simultaneously visible counted apps (e.g. YouTube + Game in Split-Screen/PiP)
         // in the usage pie chart while incrementing total wall-clock screen time ONCE!
-        val countedPkgs = activePkgs
-            .filterNot { matchedChild.allowedPackages.contains(it) }
-            .ifEmpty { activePkgs }
         repository.incrementChildScreenTime(
             childId = matchedChild.id,
             deltaSeconds = intervalSec.toLong(),
@@ -1573,6 +1590,25 @@ class ScreenTimeMonitorService : LifecycleService() {
                     }
                 }
             }
+            DeviceCommandType.UNLOCK_NOW -> {
+                val nowMs = System.currentTimeMillis()
+                instantLockDecision = false
+                instantLockDecisionUntilMs = nowMs + 4_500L
+                parentOverrideUntilMs = nowMs + 15 * 60_000L
+                lastRemoteDeviceLocked = false
+                lastChildForceLocked = false
+                clearActiveShortBreak()
+                repository.applyInstantLockStateLocally(repository.getOrCreateDeviceId(), null, false)
+                lifecycleScope.launch {
+                    withContext(Dispatchers.Main) { overlayManager.dismiss() }
+                    repository.sendInstantLockAck(false)
+                    _status.value = _status.value.copy(
+                        isLocked = false,
+                        statusNote = "Unlocked remotely by Parent (15m override)"
+                    )
+                    sendDeviceHeartbeat()
+                }
+            }
             DeviceCommandType.NONE -> {}
         }
     }
@@ -1832,6 +1868,8 @@ class ScreenTimeMonitorService : LifecycleService() {
 
     private fun isReportableUserApp(pkg: String): Boolean {
         if (pkg.isBlank() || pkg == packageName) return false
+        // Always recognize apps the parent explicitly selected in Counted Apps!
+        if (repository.children.value.any { it.effectiveCountedPackages().contains(pkg) }) return true
         if (cachedHomeLauncherPackages.contains(pkg)) return false
         if (com.cray.childcare.shared.model.SystemAppFilter.isSystemOrNonUserPackage(pkg)) return false
 

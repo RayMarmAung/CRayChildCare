@@ -107,6 +107,7 @@ class FamilyRepository(
 
     /** Offline-resilient buffer of unsent usage seconds per child (childId -> (pendingSec, lastFgPkg, activePkgs)). */
     private val pendingLanTimeDeltas = ConcurrentHashMap<String, Triple<Long, String, List<String>>>()
+    private val deletedDeviceIds = ConcurrentHashMap.newKeySet<String>()
     @Volatile
     private var lastStandbyCloudUsagePushMs: Long = 0L
     @Volatile
@@ -625,16 +626,68 @@ class FamilyRepository(
     }
 
     private fun applyCloudFetchedChildren(remoteChildren: List<ChildProfile>) {
-        // Avoid letting an in-flight GET poll overwrite a local save that is still uploading / propagating in KV
+        // Avoid letting an in-flight GET poll overwrite a local save that is still uploading / propagating
         if (isAdminHost && (System.currentTimeMillis() - lastLocalChildSaveAtMs) < 4_500L) {
             return
         }
+        val today = LocalDate.now().toString()
         val localById = _children.value.associateBy { it.id }
         val merged = remoteChildren.map { rc ->
             val lc = localById[rc.id]
             val (photo, photoTs) = resolveLatestProfilePhoto(lc, rc)
+            val baseMerged = if (lc != null) {
+                when {
+                    // Explicit parent Reset Today on remote wins
+                    rc.usageResetAtMs > lc.usageResetAtMs -> rc
+                    // Explicit parent Reset Today on local wins until cloud catches up
+                    lc.usageResetAtMs > rc.usageResetAtMs -> rc.copy(
+                        usedSecondsToday = lc.usedSecondsToday,
+                        bonusMinutesToday = lc.bonusMinutesToday,
+                        perAppUsedSecondsToday = lc.perAppUsedSecondsToday,
+                        topAppsSecondsToday = lc.topAppsSecondsToday,
+                        dailyHistoryMinutes = lc.dailyHistoryMinutes,
+                        lastUpdatedDate = lc.lastUpdatedDate,
+                        usageResetAtMs = lc.usageResetAtMs
+                    )
+                    // Normal sync: preserve max today usage so stale Cloud snapshots NEVER wipe Shared Today back to 0!
+                    lc.lastUpdatedDate == today && rc.lastUpdatedDate == today -> {
+                        val bestUsedSec = maxOf(rc.usedSecondsToday, lc.usedSecondsToday)
+                        val mergedHistory = rc.dailyHistoryMinutes.toMutableMap().apply {
+                            lc.dailyHistoryMinutes.forEach { (date, mins) ->
+                                put(date, maxOf(get(date) ?: 0, mins))
+                            }
+                            put(today, maxOf(get(today) ?: 0, (bestUsedSec / 60L).toInt()))
+                        }
+                        rc.copy(
+                            usedSecondsToday = bestUsedSec,
+                            topAppsSecondsToday = mergeMaxLongMaps(rc.topAppsSecondsToday, lc.topAppsSecondsToday),
+                            perAppUsedSecondsToday = mergeMaxLongMaps(rc.perAppUsedSecondsToday, lc.perAppUsedSecondsToday),
+                            dailyHistoryMinutes = mergedHistory
+                        )
+                    }
+                    lc.lastUpdatedDate == today && rc.lastUpdatedDate != today -> {
+                        val bestUsedSec = lc.usedSecondsToday
+                        val mergedHistory = rc.dailyHistoryMinutes.toMutableMap().apply {
+                            lc.dailyHistoryMinutes.forEach { (date, mins) ->
+                                put(date, maxOf(get(date) ?: 0, mins))
+                            }
+                            put(today, maxOf(get(today) ?: 0, (bestUsedSec / 60L).toInt()))
+                        }
+                        rc.copy(
+                            usedSecondsToday = bestUsedSec,
+                            topAppsSecondsToday = lc.topAppsSecondsToday,
+                            perAppUsedSecondsToday = lc.perAppUsedSecondsToday,
+                            dailyHistoryMinutes = mergedHistory,
+                            lastUpdatedDate = today
+                        )
+                    }
+                    else -> rc
+                }
+            } else {
+                rc
+            }
             preserveTodayMathClaim(
-                rc.copy(
+                baseMerged.copy(
                     profilePhotoBase64 = photo,
                     profilePhotoUpdatedAtMs = photoTs
                 ),
@@ -643,6 +696,53 @@ class FamilyRepository(
         }.sortedBy { it.name.lowercase() }
         _children.value = merged
         saveLocalChildren()
+    }
+
+    private fun applyCloudFetchedDevices(remoteDevices: List<ManagedDevice>) {
+        val localById = _devices.value.associateBy { it.deviceId }
+        val mergedById = LinkedHashMap<String, ManagedDevice>()
+
+        // Keep local devices (e.g. recently seen on Home Wi-Fi) unless explicitly deleted
+        for ((id, localDev) in localById) {
+            if (!deletedDeviceIds.contains(id)) {
+                mergedById[id] = localDev
+            }
+        }
+
+        // Merge cloud devices, keeping whichever heartbeat is fresher
+        for (remoteDev in remoteDevices) {
+            if (remoteDev.deviceId.isBlank() || deletedDeviceIds.contains(remoteDev.deviceId)) continue
+            val localDev = mergedById[remoteDev.deviceId]
+            mergedById[remoteDev.deviceId] = if (localDev == null) {
+                remoteDev
+            } else if (remoteDev.lastSeenTimestamp >= localDev.lastSeenTimestamp) {
+                remoteDev.copy(
+                    installedApps = remoteDev.installedApps.ifEmpty { localDev.installedApps }
+                )
+            } else {
+                localDev.copy(
+                    remoteForceLock = remoteDev.remoteForceLock,
+                    remoteForceLockAtMs = maxOf(localDev.remoteForceLockAtMs, remoteDev.remoteForceLockAtMs),
+                    iconHidden = remoteDev.iconHidden,
+                    uninstallProtected = remoteDev.uninstallProtected,
+                    faceRecognitionRequired = remoteDev.faceRecognitionRequired,
+                    assignedChildId = remoteDev.assignedChildId ?: localDev.assignedChildId,
+                    assignedChildName = remoteDev.assignedChildName ?: localDev.assignedChildName,
+                    latestCommand = if ((remoteDev.latestCommand?.timestamp ?: 0L) > (localDev.latestCommand?.timestamp ?: 0L)) {
+                        remoteDev.latestCommand
+                    } else {
+                        localDev.latestCommand
+                    },
+                    installedApps = localDev.installedApps.ifEmpty { remoteDev.installedApps }
+                )
+            }
+        }
+
+        _devices.value = mergedById.values.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
+        saveLocalDevices()
+        if (isAdminHost) {
+            recalculateSharedChildTotalsFromDevices()
+        }
     }
 
     /**
@@ -816,6 +916,7 @@ class FamilyRepository(
                     baseUrlProvider = { activeCloudUrl() },
                     familyCodeProvider = { getSavedFamilyCode() },
                     pollIntervalProvider = { if (isUsingLocalWifiPrimary()) 20_000L else 1_500L },
+                    defaultFaceRecognitionProvider = { if (isAdminHost) true else getLocalFaceRecognitionRequired() },
                     onStatusChanged = { connected, msg ->
                         _cloudRestConnected.value = connected
                         _syncStatusMessage.value = msg
@@ -829,9 +930,8 @@ class FamilyRepository(
                         if (c.isNotEmpty() || !isAdminHost) {
                             applyCloudFetchedChildren(c)
                         }
-                        if (d.isNotEmpty() || isAdminHost) {
-                            _devices.value = d
-                            saveLocalDevices()
+                        if (d.isNotEmpty() || !isAdminHost) {
+                            applyCloudFetchedDevices(d)
                         }
                         if (l.isNotEmpty()) {
                             _logs.value = l
@@ -1042,6 +1142,9 @@ class FamilyRepository(
                             ?.mapNotNull { it as? String }
                             ?: emptyList(),
                         allowedPackages = (doc.get("allowedPackages") as? List<*>)
+                            ?.mapNotNull { it as? String }
+                            ?: emptyList(),
+                        countedPackages = (doc.get("countedPackages") as? List<*>)
                             ?.mapNotNull { it as? String }
                             ?: emptyList(),
                         perAppLimitsMinutes = (doc.get("perAppLimitsMinutes") as? Map<*, *>)
@@ -1280,6 +1383,7 @@ class FamilyRepository(
             "faceEmbeddings" to embeddingsMap,
             "blockedPackages" to child.blockedPackages.distinct(),
             "allowedPackages" to child.allowedPackages.distinct(),
+            "countedPackages" to child.effectiveCountedPackages().distinct(),
             "perAppLimitsMinutes" to child.perAppLimitsMinutes,
             "perAppUsedSecondsToday" to child.effectivePerAppUsedSecondsToday(),
             "topAppsSecondsToday" to child.effectiveTopAppsSecondsToday(),
@@ -1537,10 +1641,16 @@ class FamilyRepository(
         val lockTs = if (locked) System.currentTimeMillis() else 0L
         val db = firestore
         if (db == null) {
+            val unlockCmd = if (!locked) DeviceRemoteCommand(type = DeviceCommandType.UNLOCK_NOW) else null
             _children.value = _children.value.map { it.copy(forceLocked = locked, forceLockedAtMs = lockTs) }
                 .sortedBy { it.name.lowercase() }
-            _devices.value = _devices.value.map { it.copy(remoteForceLock = locked, remoteForceLockAtMs = lockTs) }
-                .sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
+            _devices.value = _devices.value.map {
+                it.copy(
+                    remoteForceLock = locked,
+                    remoteForceLockAtMs = lockTs,
+                    latestCommand = unlockCmd ?: it.latestCommand
+                )
+            }.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
             saveLocalChildren()
             saveLocalDevices()
             markAdminStateChangedAndBroadcast()
@@ -1563,6 +1673,9 @@ class FamilyRepository(
                             assignedChildId = d.assignedChildId,
                             assignedChildName = d.assignedChildName
                         )
+                        if (unlockCmd != null) {
+                            cloudRestSync.patchDeviceCommand(cloudUrl, code, d.deviceId, unlockCmd)
+                        }
                     }
                 }
             }
@@ -1597,11 +1710,14 @@ class FamilyRepository(
         // 1. Update Admin state FIRST so any immediate child /sync poll sees the new state!
         saveChild(child.copy(forceLocked = locked, forceLockedAtMs = lockTs))
         if (!locked) {
-            // Also clear remoteForceLock on devices belonging to this child so Unlock works cleanly!
+            // Also clear remoteForceLock and send UNLOCK_NOW command so Bedtime / Time's Up locks unlock over Cloud & Wi-Fi!
             _devices.value
-                .filter { it.remoteForceLock && (it.assignedChildId == child.id || it.activeChildId == child.id || _children.value.size == 1) }
+                .filter { it.assignedChildId == child.id || it.activeChildId == child.id || _children.value.size == 1 }
                 .forEach { dev ->
-                    updateDeviceStatus(dev.copy(remoteForceLock = false, remoteForceLockAtMs = 0L))
+                    if (dev.remoteForceLock) {
+                        updateDeviceStatus(dev.copy(remoteForceLock = false, remoteForceLockAtMs = 0L))
+                    }
+                    sendDeviceCommand(dev, DeviceCommandType.UNLOCK_NOW)
                 }
         }
         // 2. Fire 35-byte direct UDP action for instant (~10ms) Lock/Unlock!
@@ -1770,13 +1886,15 @@ class FamilyRepository(
         val latest = _devices.value.find { it.deviceId == device.deviceId } ?: device
         updateDeviceStatus(latest.copy(remoteForceLock = locked, remoteForceLockAtMs = lockTs))
         if (!locked) {
-            // Also clear forceLocked on the device's assigned/active child so Unlock works cleanly!
+            // Also clear forceLocked on the device's assigned/active child and send UNLOCK_NOW
+            // so Bedtime / Time's Up / Short Break locks unlock immediately over BOTH Cloud and Wi-Fi!
             val linkedChild = _children.value.find {
                 it.id == latest.assignedChildId || it.id == latest.activeChildId
             } ?: _children.value.firstOrNull()
             if (linkedChild != null && linkedChild.forceLocked) {
                 saveChild(linkedChild.copy(forceLocked = false, forceLockedAtMs = 0L))
             }
+            sendDeviceCommand(latest, DeviceCommandType.UNLOCK_NOW)
         }
         // 2. Fire 35-byte direct UDP action for instant (~10ms) Lock/Unlock!
         val code = getSavedFamilyCode()
@@ -1799,6 +1917,7 @@ class FamilyRepository(
 
         val db = firestore
         if (db == null) {
+            deletedDeviceIds.add(deviceId)
             _devices.value = _devices.value.filterNot { it.deviceId == deviceId }
             saveLocalDevices()
             markAdminStateChangedAndBroadcast()

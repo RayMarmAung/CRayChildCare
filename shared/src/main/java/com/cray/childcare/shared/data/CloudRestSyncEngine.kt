@@ -64,6 +64,7 @@ class CloudRestSyncEngine {
         baseUrlProvider: () -> String,
         familyCodeProvider: () -> String,
         pollIntervalProvider: () -> Long = { 1500L },
+        defaultFaceRecognitionProvider: () -> Boolean = { true },
         onStatusChanged: (connected: Boolean, statusMessage: String) -> Unit,
         onStateFetched: (settings: FamilySettings?, children: List<ChildProfile>, devices: List<ManagedDevice>, logs: List<ActivityLog>) -> Unit
     ) {
@@ -73,7 +74,7 @@ class CloudRestSyncEngine {
                 val base = normalizeBaseUrl(baseUrlProvider())
                 val code = familyCodeProvider().trim().uppercase()
                 if (base.isNotBlank() && code.isNotBlank()) {
-                    val res = fetchFamilyTree(base, code, onStateFetched)
+                    val res = fetchFamilyTree(base, code, defaultFaceRecognitionProvider(), onStateFetched)
                     isConnected = res.ok
                     val standby = pollIntervalProvider() > 5_000L
                     lastStatusMessage = if (res.ok) {
@@ -262,17 +263,19 @@ class CloudRestSyncEngine {
     fun fetchFamilyState(
         baseUrl: String,
         familyCode: String,
+        defaultFaceRecognition: Boolean = true,
         onStateFetched: (FamilySettings?, List<ChildProfile>, List<ManagedDevice>, List<ActivityLog>) -> Unit
     ): CloudHttpResult {
         val base = normalizeBaseUrl(baseUrl)
         val code = familyCode.trim().uppercase()
         if (base.isBlank() || code.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
-        return fetchFamilyTree(base, code, onStateFetched)
+        return fetchFamilyTree(base, code, defaultFaceRecognition, onStateFetched)
     }
 
     private fun fetchFamilyTree(
         base: String,
         code: String,
+        defaultFaceRecognition: Boolean = true,
         onStateFetched: (FamilySettings?, List<ChildProfile>, List<ManagedDevice>, List<ActivityLog>) -> Unit
     ): CloudHttpResult {
         val res = request("GET", "$base/families/$code.json", null)
@@ -304,9 +307,20 @@ class CloudRestSyncEngine {
             if (rootObj.has("devices") && rootObj.get("devices").isJsonObject) {
                 for ((_, el) in rootObj.getAsJsonObject("devices").entrySet()) {
                     if (el.isJsonObject) {
-                        runCatching { gson.fromJson(el, ManagedDevice::class.java) }
+                        val devObj = el.asJsonObject
+                        runCatching { gson.fromJson(devObj, ManagedDevice::class.java) }
                             .getOrNull()
-                            ?.let { if (it.deviceId.isNotBlank()) devices.add(it) }
+                            ?.let { parsed ->
+                                if (parsed.deviceId.isNotBlank()) {
+                                    // Gson sets missing primitive Booleans to false (bypassing Kotlin `= true` defaults).
+                                    // Preserve true defaults whenever CRayAdmin hasn't explicitly written the flag yet!
+                                    val fixed = parsed.copy(
+                                        uninstallProtected = if (devObj.has("uninstallProtected")) parsed.uninstallProtected else true,
+                                        faceRecognitionRequired = if (devObj.has("faceRecognitionRequired")) parsed.faceRecognitionRequired else defaultFaceRecognition
+                                    )
+                                    devices.add(fixed)
+                                }
+                            }
                     }
                 }
             }

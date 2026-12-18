@@ -220,15 +220,18 @@ class ChildLockAccessibilityService : AccessibilityService() {
                     performGlobalAction(GLOBAL_ACTION_HOME)
                     logTamperRateLimited()
                     return
+                } else {
+                    // User long-pressed a DIFFERENT app — clear any previous self long-press state so other apps can be uninstalled!
+                    lastLongPressedSelfMs = 0L
                 }
             }
 
             if (isInstaller || isSettings || isLauncher) {
-                val recentSelfLongPress = (now - lastLongPressedSelfMs) < 12_000L
+                val recentSelfLongPress = (now - lastLongPressedSelfMs) < 10_000L
                 val isContentChanged = eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
                 val shouldScan = when {
-                    isLauncher && !isInstaller && !isSettings ->
-                        !isContentChanged || recentSelfLongPress || eventMentionsSelf(event)
+                    // On Launcher, ONLY scan if user recently long-pressed System Guard (never scan the whole Home screen for other apps!)
+                    isLauncher && !isInstaller && !isSettings -> recentSelfLongPress
                     isContentChanged -> {
                         if (now - lastUninstallContentScanMs >= 250L) {
                             lastUninstallContentScanMs = now
@@ -240,9 +243,8 @@ class ChildLockAccessibilityService : AccessibilityService() {
                     else -> true
                 }
                 if (shouldScan && isTargetingSelfUninstallOrDisable(
-                        event,
-                        requireActionKeyword = isLauncher,
-                        assumeSelfFromRecentLongPress = isLauncher && recentSelfLongPress
+                        event = event,
+                        assumeSelfFromRecentLongPress = isLauncher && !isInstaller && !isSettings && recentSelfLongPress
                     )
                 ) {
                     performGlobalAction(GLOBAL_ACTION_BACK)
@@ -301,11 +303,10 @@ class ChildLockAccessibilityService : AccessibilityService() {
 
     private fun isTargetingSelfUninstallOrDisable(
         event: AccessibilityEvent,
-        requireActionKeyword: Boolean,
         assumeSelfFromRecentLongPress: Boolean = false
     ): Boolean {
         var mentionsSelf = assumeSelfFromRecentLongPress
-        var mentionsAction = !requireActionKeyword
+        var mentionsAction = false
         val selfLabels = getSelfLabels()
         val selfLabelsLower = selfLabels.map { it.lowercase() }
 
@@ -324,6 +325,8 @@ class ChildLockAccessibilityService : AccessibilityService() {
                         s.contains("remove") ||
                         s.contains("delete") ||
                         s.contains("do you want to") ||
+                        s.contains("use system guard") ||
+                        s.contains("turn off") ||
                         s.contains("ဖြုတ်") ||
                         s.contains("ဖျက်")
                     )
@@ -337,47 +340,38 @@ class ChildLockAccessibilityService : AccessibilityService() {
         event.contentDescription?.toString()?.let { checkText(it) }
         if (mentionsSelf && mentionsAction) return true
 
-        // 2. Collect roots from event.source, rootInActiveWindow, and all interactive windows
-        val roots = linkedSetOf<AccessibilityNodeInfo>()
-        try { event.source?.let { roots.add(it) } } catch (_: Exception) {}
-        try { rootInActiveWindow?.let { roots.add(it) } } catch (_: Exception) {}
-        try {
-            for (win in windows) {
-                val r = win.root ?: continue
-                val rPkg = r.packageName?.toString().orEmpty()
-                if (rPkg != packageName && rPkg != "com.android.systemui") {
-                    roots.add(r)
-                }
-            }
-        } catch (_: Exception) {}
+        // 2. ONLY inspect the single active foreground window (NEVER background launcher windows behind an installer dialog!)
+        val activeRoot = try {
+            rootInActiveWindow ?: event.source
+        } catch (_: Exception) {
+            null
+        } ?: return false
 
-        // 3. Fast native C++ text search across the ENTIRE window tree (no 240-node cutoff!)
-        val actionQueries = listOf("Uninstall", "App info", "Force stop", "Deactivate", "Remove", "ဖြုတ်")
-        for (root in roots) {
-            if (!mentionsSelf) {
-                for (label in selfLabels) {
-                    val found = try { root.findAccessibilityNodeInfosByText(label) } catch (_: Exception) { null }
-                    if (!found.isNullOrEmpty()) {
-                        mentionsSelf = true
-                        break
-                    }
+        // 3. Fast native C++ text search within THIS active window only
+        val actionQueries = listOf("Uninstall", "App info", "Force stop", "Deactivate", "Disable", "Remove", "Turn off", "ဖြုတ်")
+        if (!mentionsSelf) {
+            for (label in selfLabels) {
+                val found = try { activeRoot.findAccessibilityNodeInfosByText(label) } catch (_: Exception) { null }
+                if (!found.isNullOrEmpty()) {
+                    mentionsSelf = true
+                    break
                 }
             }
-            if (!mentionsAction) {
-                for (q in actionQueries) {
-                    val found = try { root.findAccessibilityNodeInfosByText(q) } catch (_: Exception) { null }
-                    if (!found.isNullOrEmpty()) {
-                        mentionsAction = true
-                        break
-                    }
-                }
-            }
-            if (mentionsSelf && mentionsAction) return true
         }
+        if (!mentionsAction) {
+            for (q in actionQueries) {
+                val found = try { activeRoot.findAccessibilityNodeInfosByText(q) } catch (_: Exception) { null }
+                if (!found.isNullOrEmpty()) {
+                    mentionsAction = true
+                    break
+                }
+            }
+        }
+        if (mentionsSelf && mentionsAction) return true
 
-        // 4. Fallback BFS for contentDescription-only nodes (icon buttons without text)
+        // 4. Fallback BFS for contentDescription-only nodes within THIS active window only
         val queue = ArrayDeque<AccessibilityNodeInfo>()
-        roots.forEach { queue.add(it) }
+        queue.add(activeRoot)
         var visited = 0
         while (queue.isNotEmpty() && visited < 240) {
             val node = queue.removeFirst()

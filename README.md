@@ -84,11 +84,12 @@
     - **Learn & Reward**: As long as every question is attempted, if any answers are missed the tablet displays the **correct answers for 8 seconds** so the child learns, then automatically grants the bonus time and unlocks.
 
 ### 6. App Rules, Smart Counting & Instant Remote Device Controls
-- **4-Mode Per-Child App Rules** (synced with real installed apps on each child device):
+- **5-Mode Per-Child App Rules** (synced with real installed apps fetched from each child device):
+  - **📊 Counted Apps (`Count ✓`)** — optionally pick *exact* APKs from your child's devices so **only** those selected apps (plus time-limited apps) count toward **Shared Today** screen time.
   - **Block (Prohibited APKs)** — instantly blocks restricted apps.
   - **Per-App Daily Limits** (`15m–60m` per day for apps like YouTube or games).
   - **Free / Study Excluded Apps** — apps like **Microsoft Teams**, **WPS Office**, **Zoom**, or **Google Classroom** pause the screen-time & break counters so homework/online classes never consume play time (unless a game or YouTube is open in split-screen).
-  - **Normal** — counts toward the shared daily pool.
+  - **Normal** — counts toward the shared daily pool when no explicit Counted Apps whitelist is set.
 - **Smart User-App-Only Counting & Advanced Activity Reports**:
   - Automatically pauses screen-time counting when no user app is open (Home screen / Launcher, Gestures, Keyboards, System UI, Settings, Recents) and filters system packages out of reports.
   - **Daily / Weekly / Monthly / Yearly Reports** (365-day retention) with **APK Usage Donut Pie Chart**, **Smart Reduce / Keep / Increase Advice** with 1-tap apply actions, and **A4 PDF Report Export**.

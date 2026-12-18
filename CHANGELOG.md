@@ -2,6 +2,17 @@
 
 All notable features and fixes for **CRayChildCare** (`CRayAdmin` & `CRayChild`).
 
+## [v1.5.2] - 2026-12-18
+### Added
+- **Explicit Counted Apps APK Picker (`Count ✓`)**: Browse all installed APKs fetched from child devices in `CRayAdmin → Children → Apps` and tap **`Count`** on specific apps (e.g. YouTube, Roblox, games) so **only** those selected APKs (+ time-limited apps) count toward **Shared Today** screen time.
+- **Remote Unlock During Bedtime / Time's Up / Break (`UNLOCK_NOW`)**: Tapping **Unlock** or **UNLOCK ALL** in `CRayAdmin` now immediately dismisses Bedtime, Time's Up, and Short Break locks over both **Home Wi-Fi and 4G/5G Cloud Sync** with a 15-minute parent override.
+- **1-Tap Device Admin Setup Row**: Added **Uninstall Protection (Device Admin)** directly under `CRayChild → 2. Grant Daemon Permissions`.
+
+### Fixed
+- **Shared Today Cloud Sync & Device Merge**: Fixed Cloud polling overwriting local `usedSecondsToday` or wiping Wi-Fi-connected devices; Cloud device sync now merges cleanly and recalculates Shared Today slot bitsets.
+- **Dedicated Tablet Face ID & Uninstall Protection Defaults**: Fixed Gson defaulting missing `uninstallProtected` / `faceRecognitionRequired` flags to `false` on fresh VPS device records.
+- **Uninstall Protection False Positive on Other Apps**: Scoped Accessibility uninstall detection strictly to the single active foreground window (never background launcher windows) and cleared long-press state when long-pressing other apps, so only `System Guard` (`CRayChild`) is protected while all other apps uninstall normally.
+
 ## [v1.5.1] - 2026-12-18
 ### Added
 - **Smart Auto Sync (Home Wi-Fi First + 20s Cloud Standby)**: Automatically detects when all paired devices are on the same Home Wi-Fi and uses fast Local Wi-Fi (~25ms) as primary while throttling Cloud Sync to a lightweight 20s standby check (cutting VPS traffic by ~90% while still allowing a remote parent on 4G/5G to lock, message, or call home tablets). Automatically wakes up to fast 1.5s Cloud Sync within 1 second whenever any device moves to 4G/5G or another Wi-Fi.

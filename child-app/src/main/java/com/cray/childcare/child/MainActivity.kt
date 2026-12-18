@@ -514,6 +514,17 @@ private fun ChildDaemonSetupRoot() {
                             context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                         }
                     }
+                    PermissionRow("Uninstall Protection (Device Admin)", hasDeviceAdmin) {
+                        val adminComp = ComponentName(context, ChildDeviceAdminReceiver::class.java)
+                        val adminIntent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                            putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComp)
+                            putExtra(
+                                DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                                "Prevents children from uninstalling System Guard without parent permission."
+                            )
+                        }
+                        context.startActivity(adminIntent)
+                    }
                 }
             }
 
