@@ -364,7 +364,7 @@ private fun ChildDaemonSetupRoot() {
                                     text = if (wifiOnlyMode) {
                                         "ON — Connects directly to CRayAdmin on Home Wi-Fi (no cloud needed)"
                                     } else {
-                                        "OFF — Syncs automatically over 4G/5G Mobile Data & Wi-Fi"
+                                        "OFF — Auto: Fast Home Wi-Fi when together, Cloud Sync on 4G/5G"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant

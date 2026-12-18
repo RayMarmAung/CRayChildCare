@@ -63,6 +63,7 @@ class CloudRestSyncEngine {
     fun startPolling(
         baseUrlProvider: () -> String,
         familyCodeProvider: () -> String,
+        pollIntervalProvider: () -> Long = { 1500L },
         onStatusChanged: (connected: Boolean, statusMessage: String) -> Unit,
         onStateFetched: (settings: FamilySettings?, children: List<ChildProfile>, devices: List<ManagedDevice>, logs: List<ActivityLog>) -> Unit
     ) {
@@ -74,8 +75,10 @@ class CloudRestSyncEngine {
                 if (base.isNotBlank() && code.isNotBlank()) {
                     val res = fetchFamilyTree(base, code, onStateFetched)
                     isConnected = res.ok
+                    val standby = pollIntervalProvider() > 5_000L
                     lastStatusMessage = if (res.ok) {
-                        "Cloud Sync Connected (4G/5G & Wi-Fi)"
+                        if (standby) "Auto • Home Wi-Fi (Cloud Standby)"
+                        else "Auto • Cloud Sync (4G/5G & Wi-Fi)"
                     } else {
                         res.error ?: "Cloud sync error (HTTP ${res.code})"
                     }
@@ -83,7 +86,16 @@ class CloudRestSyncEngine {
                 } else {
                     isConnected = false
                 }
-                delay(1500L)
+                // Sleep in 1s slices so if a device leaves Wi-Fi, fast 1.5s Cloud Sync wakes up within 1s!
+                var waitedMs = 0L
+                while (isActive) {
+                    val targetMs = pollIntervalProvider().coerceAtLeast(1500L)
+                    val remaining = targetMs - waitedMs
+                    if (remaining <= 0L) break
+                    val step = remaining.coerceAtMost(1000L)
+                    delay(step)
+                    waitedMs += step
+                }
             }
         }
     }

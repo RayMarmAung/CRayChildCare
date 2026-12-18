@@ -1170,7 +1170,7 @@ private fun AdminAppRoot() {
                         Toast.makeText(
                             context,
                             if (enabled) "Wi-Fi Only Mode enabled (no cloud needed!)"
-                            else "Cloud + Wi-Fi Mode enabled (4G/5G & Wi-Fi)",
+                            else "Auto Mode enabled (Home Wi-Fi first, Cloud on 4G/5G)",
                             Toast.LENGTH_SHORT
                         ).show()
                     },
@@ -3140,15 +3140,15 @@ private fun SettingsTab(
             }
         }
 
-        // Foldable GroupBox 1: Sync Mode (Wi-Fi Only vs Cloud Sync)
+        // Foldable GroupBox 1: Sync Mode (Auto Wi-Fi/Cloud vs Wi-Fi Only)
         EditSectionGroupBox(
             title = "🌐 Sync Mode",
             subtitle = if (wifiOnlyMode) {
                 "Wi-Fi Only • Host IP: ${wifiIp.ifBlank { "Connect to Wi-Fi" }}"
             } else if (isCloudAvailable) {
-                "Cloud Sync Active (4G/5G & Wi-Fi)"
+                "Auto • Home Wi-Fi + Cloud Sync (4G/5G)"
             } else {
-                "Cloud Sync (Connecting...) • Wi-Fi: ${wifiIp.ifBlank { "Ready" }}"
+                "Auto • Connecting Cloud • Wi-Fi: ${wifiIp.ifBlank { "Ready" }}"
             },
             expanded = expandedSection == "sync",
             onToggleExpand = { toggleSection("sync") }
@@ -3162,7 +3162,7 @@ private fun SettingsTab(
                     Text("Wi-Fi Only Mode", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                     Text(
                         if (wifiOnlyMode) "Fast local Wi-Fi only (IP: ${wifiIp.ifBlank { "Not connected" }})"
-                        else "Cloud Sync + Home Wi-Fi (4G/5G & Wi-Fi)",
+                        else "Auto: Fast Home Wi-Fi when together, Cloud Sync on 4G/5G",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

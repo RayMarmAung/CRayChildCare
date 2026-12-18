@@ -2,6 +2,11 @@
 
 All notable features and fixes for **CRayChildCare** (`CRayAdmin` & `CRayChild`).
 
+## [v1.5.1] - 2026-12-18
+### Added
+- **Smart Auto Sync (Home Wi-Fi First + 20s Cloud Standby)**: Automatically detects when all paired devices are on the same Home Wi-Fi and uses fast Local Wi-Fi (~25ms) as primary while throttling Cloud Sync to a lightweight 20s standby check (cutting VPS traffic by ~90% while still allowing a remote parent on 4G/5G to lock, message, or call home tablets). Automatically wakes up to fast 1.5s Cloud Sync within 1 second whenever any device moves to 4G/5G or another Wi-Fi.
+- **GNU GPL v3.0 License**: Switched project license to **GNU General Public License v3.0 (GPL-3.0)**.
+
 ## [v1.5.0] - 2026-12-18
 ### Added
 - **Built-in VPS Cloud Sync + Simple Wi-Fi Only Mode Toggle**: Pre-configured both `CRayAdmin` and `CRayChild` with the dedicated VPS Cloud Sync Relay so 4G/5G Mobile Data & Wi-Fi sync works immediately out of the box with zero URL setup. Simplified Sync Mode UI to a single **Wi-Fi Only Mode** toggle in both apps.

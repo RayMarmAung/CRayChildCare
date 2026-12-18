@@ -101,10 +101,11 @@
 - Bundles open-source **Noto Sans Myanmar (Regular & Bold)** across both `CRayAdmin` (Jetpack Compose typography) and `CRayChild` (overlay `TextView`s with generous line spacing) so **Myanmar Unicode** and other scripts render cleanly even on Honor/Xiaomi devices with custom or Zawgyi system themes.
 - Full UTF-8 byte-length handling across Wi-Fi LAN Sync, Cloud Sync, and Review Sheet answer matching.
 
-### 8. Flexible Sync: Built-in VPS Cloud Sync & Multi-Admin Home Wi-Fi Mode
-- **Built-in Cloud Sync (Wi-Fi + 4G/5G Mobile Data — Zero Setup)**:
-  - Pre-configured with a dedicated self-hosted VPS Cloud Sync Relay (`vps-server/server.js`), so both `CRayAdmin` and `CRayChild` sync automatically over **4G/5G Mobile Data and Wi-Fi** right out of the box — just enter the same Family Code.
-  - Includes a single **Wi-Fi Only Mode** toggle in both apps whenever you want to switch to 100% local Home Wi-Fi only (no internet required).
+### 8. Flexible Sync: Smart Auto Wi-Fi + Built-in VPS Cloud Sync
+- **Smart Auto Sync (Home Wi-Fi First + Cloud Auto-Fallback — Zero Setup)**:
+  - Pre-configured with a dedicated self-hosted VPS Cloud Sync Relay (`vps-server/server.js`), so both `CRayAdmin` and `CRayChild` sync automatically over **Home Wi-Fi and 4G/5G Mobile Data** right out of the box — just enter the same Family Code.
+  - **Automatic Wi-Fi Detection**: When all paired devices are on the same Home Wi-Fi, fast Local Wi-Fi (~25ms) handles live sync while Cloud Sync drops to a lightweight 20s standby check (cutting VPS traffic by ~90% while still allowing a remote parent on 4G/5G to control home tablets). The instant any device leaves Wi-Fi, fast 1.5s Cloud Sync wakes up within 1 second.
+  - Includes a single **Wi-Fi Only Mode** toggle in both apps whenever you want 100% local Home Wi-Fi only (zero internet/cloud traffic).
   - Self-hostable on any Ubuntu/Debian VPS (`vps-server/`) or Cloudflare Worker KV (`cloudflare-worker/`).
 - **Zero-Config Multi-Admin Home Wi-Fi Mode** *(Works completely offline / no external servers)*:
   - **Both Mom's and Dad's phones (or 3+ Admin devices)** can control all children's tablets simultaneously using the same Family Code.

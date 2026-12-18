@@ -107,6 +107,10 @@ class FamilyRepository(
 
     /** Offline-resilient buffer of unsent usage seconds per child (childId -> (pendingSec, lastFgPkg, activePkgs)). */
     private val pendingLanTimeDeltas = ConcurrentHashMap<String, Triple<Long, String, List<String>>>()
+    @Volatile
+    private var lastStandbyCloudUsagePushMs: Long = 0L
+    @Volatile
+    private var lastStandbyCloudHeartbeatPushMs: Long = 0L
 
     private val _lanConnected = MutableStateFlow(false)
     val lanConnected: StateFlow<Boolean> = _lanConnected.asStateFlow()
@@ -209,6 +213,22 @@ class FamilyRepository(
 
     private fun activeCloudUrl(): String {
         return if (isWifiOnlyMode()) "" else FIXED_CLOUD_SYNC_URL
+    }
+
+    /**
+     * True when local Wi-Fi LAN should be the primary transport:
+     * - Always true in Wi-Fi Only Mode.
+     * - In Auto mode: true when all known devices are actively communicating on the same Wi-Fi,
+     *   in which case Cloud Sync drops to a lightweight 20s standby check (waking up in <=1s if
+     *   any device moves to 4G/5G or another Wi-Fi).
+     */
+    fun isUsingLocalWifiPrimary(): Boolean {
+        if (isWifiOnlyMode()) return true
+        return if (isAdminHost) {
+            lanSync.areAllDevicesOnSameWifi(_devices.value.map { it.deviceId })
+        } else {
+            lanSync.isChildOnSameWifiAsAdmin()
+        }
     }
 
     fun getLocalWifiIp(): String = lanSync.getLocalWifiIpAddress()
@@ -790,10 +810,12 @@ class FamilyRepository(
             loadLocalState(code)
             val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
-                // Cloud REST Sync over 4G/5G Mobile Data & any Wi-Fi!
+                // Smart Auto Sync: fast 1.5s Cloud Sync on 4G/5G or remote Wi-Fi,
+                // lightweight 20s Cloud Standby when all devices are on the same Home Wi-Fi!
                 cloudRestSync.startPolling(
                     baseUrlProvider = { activeCloudUrl() },
                     familyCodeProvider = { getSavedFamilyCode() },
+                    pollIntervalProvider = { if (isUsingLocalWifiPrimary()) 20_000L else 1_500L },
                     onStatusChanged = { connected, msg ->
                         _cloudRestConnected.value = connected
                         _syncStatusMessage.value = msg
@@ -1329,25 +1351,7 @@ class FamilyRepository(
                 recordLocalDeviceUsageRange(childId, windowStartMs, windowEndMs)
             }
             applyLocalTimeIncrement(childId, deltaSeconds, primaryPkg, resolvedPkgs)
-            val cloudUrl = activeCloudUrl()
-            if (cloudUrl.isNotBlank()) {
-                val updatedChild = _children.value.find { it.id == childId }
-                if (updatedChild != null) {
-                    withContext(Dispatchers.IO) {
-                        cloudRestSync.patchChildUsage(
-                            baseUrl = cloudUrl,
-                            familyCode = code,
-                            childId = updatedChild.id,
-                            usedSecondsToday = updatedChild.usedSecondsToday,
-                            perAppUsedSecondsToday = updatedChild.perAppUsedSecondsToday,
-                            topAppsSecondsToday = updatedChild.topAppsSecondsToday,
-                            dailyHistoryMinutes = updatedChild.dailyHistoryMinutes,
-                            dailyAppHistoryMinutes = updatedChild.dailyAppHistoryMinutes,
-                            lastUpdatedDate = updatedChild.lastUpdatedDate
-                        )
-                    }
-                }
-            }
+            var lanOk = false
             if (!isAdminHost) {
                 val prev = pendingLanTimeDeltas[childId]
                 val totalToSend = (prev?.first ?: 0L) + deltaSeconds
@@ -1361,8 +1365,36 @@ class FamilyRepository(
                         LanTimeIncrementRequest(childId, totalToSend, pkgToSend, pkgsToSend)
                     )
                     if (ok) {
+                        lanOk = true
                         _lanConnected.value = true
                         pendingLanTimeDeltas.remove(childId)
+                    }
+                }
+            }
+            val cloudUrl = activeCloudUrl()
+            val nowMs = System.currentTimeMillis()
+            val shouldPushCloudUsage = cloudUrl.isNotBlank() && (
+                isAdminHost ||
+                    !lanOk ||
+                    !isUsingLocalWifiPrimary() ||
+                    (nowMs - lastStandbyCloudUsagePushMs >= 20_000L)
+                )
+            if (shouldPushCloudUsage) {
+                val updatedChild = _children.value.find { it.id == childId }
+                if (updatedChild != null) {
+                    lastStandbyCloudUsagePushMs = nowMs
+                    withContext(Dispatchers.IO) {
+                        cloudRestSync.patchChildUsage(
+                            baseUrl = cloudUrl,
+                            familyCode = code,
+                            childId = updatedChild.id,
+                            usedSecondsToday = updatedChild.usedSecondsToday,
+                            perAppUsedSecondsToday = updatedChild.perAppUsedSecondsToday,
+                            topAppsSecondsToday = updatedChild.topAppsSecondsToday,
+                            dailyHistoryMinutes = updatedChild.dailyHistoryMinutes,
+                            dailyAppHistoryMinutes = updatedChild.dailyAppHistoryMinutes,
+                            lastUpdatedDate = updatedChild.lastUpdatedDate
+                        )
                     }
                 }
             }
@@ -1610,8 +1642,28 @@ class FamilyRepository(
             val updated = _devices.value.filterNot { it.deviceId == toSave.deviceId } + toSave
             _devices.value = updated.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
             saveLocalDevices()
+            var lanOk = false
+            if (isAdminHost) {
+                markAdminStateChangedAndBroadcast()
+            } else {
+                withContext(Dispatchers.IO) {
+                    val ok = lanSync.pushDeviceHeartbeat(code, getSavedAdminHostIp(), toSave)
+                    if (ok) {
+                        lanOk = true
+                        _lanConnected.value = true
+                    }
+                }
+            }
             val cloudUrl = activeCloudUrl()
-            if (cloudUrl.isNotBlank()) {
+            val nowMs = System.currentTimeMillis()
+            val shouldPushCloudHeartbeat = cloudUrl.isNotBlank() && (
+                isAdminHost ||
+                    !lanOk ||
+                    !isUsingLocalWifiPrimary() ||
+                    (nowMs - lastStandbyCloudHeartbeatPushMs >= 20_000L)
+                )
+            if (shouldPushCloudHeartbeat) {
+                if (!isAdminHost) lastStandbyCloudHeartbeatPushMs = nowMs
                 withContext(Dispatchers.IO) {
                     val res = if (isAdminHost) {
                         cloudRestSync.patchDeviceAdminFlags(
@@ -1631,14 +1683,6 @@ class FamilyRepository(
                     }
                     _cloudRestConnected.value = res.ok
                     if (!res.ok && res.error != null) _syncStatusMessage.value = res.error
-                }
-            }
-            if (isAdminHost) {
-                markAdminStateChangedAndBroadcast()
-            } else {
-                withContext(Dispatchers.IO) {
-                    val ok = lanSync.pushDeviceHeartbeat(code, getSavedAdminHostIp(), toSave)
-                    if (ok) _lanConnected.value = true
                 }
             }
             return

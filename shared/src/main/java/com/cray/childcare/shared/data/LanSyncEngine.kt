@@ -107,6 +107,12 @@ class LanSyncEngine(
     /** All child tablet IPs that recently talked to this CRayAdmin (ip -> lastSeenMs) for instant unicast UDP push! */
     private val knownChildIps = ConcurrentHashMap<String, Long>()
 
+    /** Child deviceIds that recently sent a LAN heartbeat to this CRayAdmin (deviceId -> lastSeenMs). */
+    private val lanSeenDeviceIds = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var lastChildLanSuccessMs: Long = 0L
+
     @Volatile
     var discoveredAdminHost: String? = null
         private set
@@ -114,6 +120,27 @@ class LanSyncEngine(
     @Volatile
     var isConnectedToLanHost: Boolean = false
         private set
+
+    /** True on CRayChild when actively reaching CRayAdmin on the same local Wi-Fi. */
+    fun isChildOnSameWifiAsAdmin(windowMs: Long = 15_000L): Boolean {
+        if (isAdminHost) return false
+        if (getLocalWifiIpAddress().isBlank()) return false
+        return isConnectedToLanHost && (System.currentTimeMillis() - lastChildLanSuccessMs) <= windowMs
+    }
+
+    /** True on CRayAdmin when on Wi-Fi and every known paired child device is actively talking over local Wi-Fi. */
+    fun areAllDevicesOnSameWifi(deviceIds: List<String>, windowMs: Long = 35_000L): Boolean {
+        if (!isAdminHost) return false
+        if (getLocalWifiIpAddress().isBlank()) return false
+        val activeIds = deviceIds.filter { it.isNotBlank() }
+        if (activeIds.isEmpty()) return false
+        val now = System.currentTimeMillis()
+        lanSeenDeviceIds.entries.removeIf { now - it.value > windowMs * 3 }
+        return activeIds.all { id ->
+            val seen = lanSeenDeviceIds[id] ?: 0L
+            (now - seen) <= windowMs
+        }
+    }
 
     fun getActiveAdminHosts(manualHostIp: String = ""): List<String> {
         val now = System.currentTimeMillis()
@@ -508,6 +535,7 @@ class LanSyncEngine(
                     val bestSnap = results.maxByOrNull { it.adminUpdatedAt }
                     if (bestSnap != null) {
                         isConnectedToLanHost = true
+                        lastChildLanSuccessMs = System.currentTimeMillis()
                         onSnapshotReceived(bestSnap)
                     } else {
                         isConnectedToLanHost = false
@@ -871,6 +899,7 @@ class LanSyncEngine(
                     method == "POST" && route == "/device" -> {
                         val dev = gson.fromJson(body, ManagedDevice::class.java)
                         if (dev != null && dev.deviceId.isNotBlank()) {
+                            lanSeenDeviceIds[dev.deviceId] = System.currentTimeMillis()
                             onDeviceHeartbeat(dev)
                         }
                         writeHttpResponse(s, 200, """{"ok":true}""")
@@ -985,5 +1014,7 @@ class LanSyncEngine(
         childPeerUdpSocket = null
         multicastLock = null
         isConnectedToLanHost = false
+        lastChildLanSuccessMs = 0L
+        lanSeenDeviceIds.clear()
     }
 }
