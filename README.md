@@ -4,7 +4,7 @@
 
 <h1 align="center">CRayChildCare</h1>
 <p align="center">
-  <strong>Open-Source Android Parental Control, Face-Recognition Screen Time, Study Rewards &amp; Family Voice Call Suite</strong>
+  <strong>Open-Source Android Parental Control, Face-Recognition Screen Time, Study Rewards &amp; Family Audio/Video Call Suite</strong>
 </p>
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL v3" /></a>
@@ -47,6 +47,8 @@
   - 9 character signature sounds plus **Rubber Chicken Chaos**, **Banana-Peel Slip & BONK!**, **Whoopee Cushion Toot**, **Kazoo Party Fanfare**, **Alien Bloop-Bleep**, **Playful Puppy Yip**, **Pinball Boing & DING!**, and **Giggly Duck Parade** — plus chipmunk/minion giggles, duck quacks, bubble pops, and sad trombone *"wah-wah-waaah!"*.
 - **10 Animated Selectable Lock-Screen Wallpapers**:
   - 🐣 **Pink Chicks** *(Default — pastel pink with hopping baby chicks)*, 🐤 **Como Garden**, 🐛 **Larva Duo**, 🐰 **Bunny Meadow**, 🐸 **Frog Pond**, 🌈 **Rainbow Hearts**, ☁️ **Sky Clouds**, ✨ **Mint Stars**, 🍬 **Candy Sunset**, and 🌙 **Night Galaxy**.
+- **3 Dedicated Lock Screen Messages** (editable in `Edit Child`, `Lock Text`, and the `Lock` dialog):
+  - **⏱️ Daily Shared Limit Message** (`TIME_UP`), **🌙 Bedtime Lock Message** (`BEDTIME`), and **🔒 Parent Lock Message** (`REMOTE_LOCK`), plus automatic `"🕒 Outside Allowed Hours!"` messaging during daytime windows.
 - **Live Lock-Screen Text from `CRayAdmin`**: Update messages (or quick presets) live on an already-locked screen.
 - **Media Pause & Built-in Touch Keypad**: Automatically pauses YouTube/media playback on lock (`AUDIOFOCUS_GAIN` + Home kick) and uses a built-in touch PIN keypad so Xiaomi/Honor overlays never flicker.
 
@@ -63,8 +65,10 @@
   - **🍽️ Family / Dinner Mode (30m)**: Friendly timed lock with live countdown that **auto-unlocks** when finished.
 - **Gentle Countdown Warnings**: Configurable 15-min, 5-min, and 1-min floating warning banners before lockdown.
 
-### 4. Two-Way Real-Time Voice Call (Walkie-Talkie) & Instant Messages
-- **Single-Device & Child-Wide Calls / Messages**:
+### 4. Two-Way Live Video Call (WebRTC), Real-Time Voice Call & Instant Messages
+- **Built-in 2-Way Live Video Call (`📹 Video`)**:
+  - Tap **`📹 Video`** right beside **`🎙️ Call`** in `CRayAdmin → Devices` to start a real-time 2-way audio + video call over Android's built-in WebRTC engine using your existing VPS sync relay — with Mute, Camera On/Off, Front/Back Camera Flip, speakerphone routing, and incoming call support even while the child's tablet is locked.
+- **Single-Device & Child-Wide Voice Calls / Messages**:
   - **Devices tab**: **`🎙️ Call`** and **`💬 Msg`** target **one specific tablet** only.
   - **Children tab**: **`🎙️ Call All`** and **`💬 Msg All`** reach **all devices** belonging to that child.
   - Record Mom or Dad's **real voice** (compressed 8 kHz PCM + GZIP) or send instant floating messages (full Unicode & Myanmar text) that appear right over YouTube or games.
@@ -84,12 +88,11 @@
     - **Learn & Reward**: As long as every question is attempted, if any answers are missed the tablet displays the **correct answers for 8 seconds** so the child learns, then automatically grants the bonus time and unlocks.
 
 ### 6. App Rules, Smart Counting & Instant Remote Device Controls
-- **5-Mode Per-Child App Rules** (synced with real installed apps fetched from each child device):
-  - **📊 Counted Apps (`Count ✓`)** — optionally pick *exact* APKs from your child's devices so **only** those selected apps (plus time-limited apps) count toward **Shared Today** screen time.
-  - **Block (Prohibited APKs)** — instantly blocks restricted apps.
-  - **Per-App Daily Limits** (`15m–60m` per day for apps like YouTube or games).
-  - **Free / Study Excluded Apps** — apps like **Microsoft Teams**, **WPS Office**, **Zoom**, or **Google Classroom** pause the screen-time & break counters so homework/online classes never consume play time (unless a game or YouTube is open in split-screen).
-  - **Normal** — counts toward the shared daily pool when no explicit Counted Apps whitelist is set.
+- **4-Category Per-Child App Rules** (with permanently cached child APKs that persist across `CRayAdmin` restarts even when tablets are offline):
+  - **📊 Count (`Count ✓`)** — optionally pick *exact* APKs from your child's devices so **only** those selected apps (plus time-limited apps) count toward **Daily Shared Limit**.
+  - **📚 Study (`Study ✓`)** — apps like **Microsoft Teams**, **WPS Office**, **Zoom**, or **Google Classroom** stay allowed during **Study Mode** and pause screen-time & break counters so homework/online classes never consume play time.
+  - **🚫 Block** — instantly blocks restricted apps.
+  - **⏱️ Limit** — per-app daily time limits (`15m–60m` per day for apps like YouTube or games).
 - **Smart User-App-Only Counting & Advanced Activity Reports**:
   - Automatically pauses screen-time counting when no user app is open (Home screen / Launcher, Gestures, Keyboards, System UI, Settings, Recents) and filters system packages out of reports.
   - **Daily / Weekly / Monthly / Yearly Reports** (365-day retention) with **APK Usage Donut Pie Chart**, **Smart Reduce / Keep / Increase Advice** with 1-tap apply actions, and **A4 PDF Report Export**.

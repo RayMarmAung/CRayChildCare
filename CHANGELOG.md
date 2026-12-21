@@ -2,6 +2,19 @@
 
 All notable features and fixes for **CRayChildCare** (`CRayAdmin` & `CRayChild`).
 
+## [v1.5.3] - 2026-12-21
+### Added
+- **Built-in 2-Way Live Video Call (`📹 Video`)**: Added live WebRTC audio+video calling right beside **🎙️ Call** in `CRayAdmin → Devices` using Android WebView WebRTC + existing VPS signaling (with Mute, Camera toggle, Front/Back Flip, speakerphone routing, and incoming call support even while locked).
+- **Dedicated 3-Type Lock Screen Messages**: Separated **⏱️ Daily Shared Limit Message**, **🌙 Bedtime Lock Message**, and **🔒 Parent Lock Message** across `Edit Child`, `Lock Text`, and the `Lock` confirmation dialog (plus clear `"🕒 Outside Allowed Hours!"` messaging during daytime windows).
+- **Persistent Saved Child APK List & `Study` App Classification**: Permanently caches all discovered child APKs on disk in `CRayAdmin` (so they never disappear on app restart or when tablets are offline) and classifies APKs cleanly as **Count | Study | Block | Limit** (`Free` renamed to `Study`).
+
+### Fixed
+- **Next-Day Auto-Reset of Extended Bonus Time (`Extend`)**: Added `bonusMinutesDate` and `normalizedForDate(today)` across Cloud usage PATCH, LAN sync, peer-tablet sync, and `ScreenTimeMonitorService` so yesterday's extended minutes always drop back to the normal daily limit on the next day.
+- **Dynamic Mon–Sun Limits**: Fixed Firestore sync, Gson null-safety on legacy profiles, `EditChildDialog` today-day selection & hiding the unused Default Limit slider when Mon–Sun is ON, and `⚡ Lower Daily Limit -15m` lowering today's dynamic day limit.
+- **Weekend Bedtime & Allowed Time Windows**: Fixed Gson zero/null defaults (`0:00 – 0:00`) breaking weekend bedtime lock/unlock and legacy `allowedTimeWindows` records.
+- **Healthy Short Break**: Fixed Gson `0`/`false` defaults resetting continuous-use timer on brief screen-off, persisted `lastBreakTickMs` across reboots, re-enforced active breaks on the Home screen / after service restarts, and added an inline warning if `After` ≥ daily limit.
+- **Children Tab Live State & Instant Unlock**: Prevented open dialogs (`Edit Child`, `Apps`, `Lock Text`, `Reset Today`) from overwriting live usage snapshots, made `Extend` / `Redeem Star` / `Reset Today` clear device `remoteForceLock` with instant UDP unlock, and stopped logging `FACE_DETECTED` in the live activity feed when Face Recognition is disabled.
+
 ## [v1.5.2] - 2026-12-18
 ### Added
 - **Explicit Counted Apps APK Picker (`Count ✓`)**: Browse all installed APKs fetched from child devices in `CRayAdmin → Children → Apps` and tap **`Count`** on specific apps (e.g. YouTube, Roblox, games) so **only** those selected APKs (+ time-limited apps) count toward **Shared Today** screen time.

@@ -186,7 +186,9 @@ class ChildLockAccessibilityService : AccessibilityService() {
             }
         }
 
-        val isWhitelisted = EMERGENCY_PACKAGES.contains(pkg) || allowedPackages.contains(pkg)
+        val isWhitelisted = EMERGENCY_PACKAGES.contains(pkg) ||
+            allowedPackages.contains(pkg) ||
+            (pkg == packageName && com.cray.childcare.shared.ui.VideoCallActivity.isCallActive)
 
         // 1. If device is locked, allow whitelisted emergency/study apps and keep other apps behind lock
         if (isDeviceLocked) {

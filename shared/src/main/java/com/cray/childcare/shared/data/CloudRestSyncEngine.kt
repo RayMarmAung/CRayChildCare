@@ -159,14 +159,16 @@ class CloudRestSyncEngine {
         topAppsSecondsToday: Map<String, Long>,
         dailyHistoryMinutes: Map<String, Int>,
         dailyAppHistoryMinutes: Map<String, Map<String, Int>> = emptyMap(),
-        lastUpdatedDate: String
+        lastUpdatedDate: String,
+        bonusMinutesToday: Int? = null,
+        bonusMinutesDate: String? = null
     ): CloudHttpResult {
         val base = normalizeBaseUrl(baseUrl)
         if (base.isBlank() || familyCode.isBlank()) return CloudHttpResult(false, 0, error = "No Cloud URL")
         val encodedAppHistory = dailyAppHistoryMinutes.mapValues { (_, appMap) ->
             appMap.mapKeys { it.key.replace(".", DOT_TOKEN) }
         }
-        val payload = mapOf(
+        val payload = mutableMapOf<String, Any>(
             "usedSecondsToday" to usedSecondsToday,
             "perAppUsedSecondsToday" to perAppUsedSecondsToday.mapKeys { it.key.replace(".", DOT_TOKEN) },
             "topAppsSecondsToday" to topAppsSecondsToday.mapKeys { it.key.replace(".", DOT_TOKEN) },
@@ -174,6 +176,12 @@ class CloudRestSyncEngine {
             "dailyAppHistoryMinutes" to encodedAppHistory,
             "lastUpdatedDate" to lastUpdatedDate
         )
+        if (bonusMinutesToday != null) {
+            payload["bonusMinutesToday"] = bonusMinutesToday
+        }
+        if (bonusMinutesDate != null) {
+            payload["bonusMinutesDate"] = bonusMinutesDate
+        }
         return request("PATCH", "$base/families/$familyCode/children/$childId.json", gson.toJson(payload))
     }
 
@@ -260,6 +268,27 @@ class CloudRestSyncEngine {
         return request("PUT", "$base/families/$familyCode/logs/${log.id}.json", gson.toJson(log))
     }
 
+    fun getVideoCallSignal(baseUrl: String, familyCode: String, callId: String): CloudHttpResult {
+        val base = normalizeBaseUrl(baseUrl)
+        val code = familyCode.trim().uppercase()
+        if (base.isBlank() || code.isBlank() || callId.isBlank()) return CloudHttpResult(false, 0, error = "Invalid call params")
+        return request("GET", "$base/families/$code/videoCalls/$callId.json", null)
+    }
+
+    fun patchVideoCallSignal(baseUrl: String, familyCode: String, callId: String, payloadJson: String): CloudHttpResult {
+        val base = normalizeBaseUrl(baseUrl)
+        val code = familyCode.trim().uppercase()
+        if (base.isBlank() || code.isBlank() || callId.isBlank()) return CloudHttpResult(false, 0, error = "Invalid call params")
+        return request("PATCH", "$base/families/$code/videoCalls/$callId.json", payloadJson)
+    }
+
+    fun putVideoCallSubNode(baseUrl: String, familyCode: String, callId: String, subNode: String, payloadJson: String): CloudHttpResult {
+        val base = normalizeBaseUrl(baseUrl)
+        val code = familyCode.trim().uppercase()
+        if (base.isBlank() || code.isBlank() || callId.isBlank()) return CloudHttpResult(false, 0, error = "Invalid call params")
+        return request("PUT", "$base/families/$code/videoCalls/$callId/$subNode.json", payloadJson)
+    }
+
     fun fetchFamilyState(
         baseUrl: String,
         familyCode: String,
@@ -296,9 +325,31 @@ class CloudRestSyncEngine {
             if (rootObj.has("children") && rootObj.get("children").isJsonObject) {
                 for ((_, el) in rootObj.getAsJsonObject("children").entrySet()) {
                     if (el.isJsonObject) {
-                        runCatching { gson.fromJson(el, ChildProfile::class.java) }
+                        val childObj = el.asJsonObject
+                        runCatching { gson.fromJson(childObj, ChildProfile::class.java) }
                             .getOrNull()
-                            ?.let { children.add(decodeChildFromRtdb(it)) }
+                            ?.let { parsed ->
+                                val fixed = parsed.copy(
+                                    perDayLimitMinutes = parsed.effectivePerDayLimitMinutes(),
+                                    allowedTimeWindows = parsed.effectiveAllowedTimeWindows(),
+                                    weekendBedtimeStartHour = if (childObj.has("weekendBedtimeStartHour") && parsed.weekendBedtimeStartHour in 1..23) parsed.weekendBedtimeStartHour else 22,
+                                    weekendBedtimeEndHour = if (childObj.has("weekendBedtimeEndHour") && parsed.weekendBedtimeEndHour in 1..23) parsed.weekendBedtimeEndHour else 8,
+                                    soundEnabled = if (childObj.has("soundEnabled")) parsed.soundEnabled else true,
+                                    warningMinutesBeforeLock = if (childObj.has("warningMinutesBeforeLock") && parsed.warningMinutesBeforeLock in 5..30) parsed.warningMinutesBeforeLock else 15,
+                                    cameraCoverLockEnabled = if (childObj.has("cameraCoverLockEnabled")) parsed.cameraCoverLockEnabled else true,
+                                    breakEnabled = if (childObj.has("breakEnabled")) parsed.breakEnabled else true,
+                                    breakAfterMinutes = if (childObj.has("breakAfterMinutes") && parsed.breakAfterMinutes in 5..240) parsed.breakAfterMinutes else 60,
+                                    breakDurationMinutes = if (childObj.has("breakDurationMinutes") && parsed.breakDurationMinutes in 1..60) parsed.breakDurationMinutes else 10,
+                                    mathRewardEnabled = if (childObj.has("mathRewardEnabled")) parsed.mathRewardEnabled else true,
+                                    mathRewardMinutes = if (childObj.has("mathRewardMinutes") && parsed.mathRewardMinutes in 5..30) parsed.mathRewardMinutes else 10,
+                                    minutesPerStar = if (childObj.has("minutesPerStar") && parsed.minutesPerStar > 0) parsed.minutesPerStar else 10,
+                                    mockingStyle = (parsed.mockingStyle as com.cray.childcare.shared.model.MockingStyle?) ?: com.cray.childcare.shared.model.MockingStyle.TONGUE_OUT,
+                                    lockWallpaper = (parsed.lockWallpaper as com.cray.childcare.shared.model.LockWallpaper?) ?: com.cray.childcare.shared.model.LockWallpaper.PINK_CHICKS,
+                                    mathDifficulty = (parsed.mathDifficulty as com.cray.childcare.shared.model.MathDifficulty?) ?: com.cray.childcare.shared.model.MathDifficulty.MEDIUM,
+                                    rewardMode = (parsed.rewardMode as com.cray.childcare.shared.model.RewardMode?) ?: com.cray.childcare.shared.model.RewardMode.BOTH
+                                )
+                                children.add(decodeChildFromRtdb(fixed))
+                            }
                     }
                 }
             }

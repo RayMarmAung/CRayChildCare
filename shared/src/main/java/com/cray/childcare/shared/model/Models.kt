@@ -137,6 +137,7 @@ data class ChildProfile(
     val perDayLimitMinutes: Map<String, Int> = emptyMap(),
     val usedSecondsToday: Long = 0L,
     val bonusMinutesToday: Int = 0,
+    val bonusMinutesDate: String = "",
     val bedtimeEnabled: Boolean = true,
     val bedtimeStartHour: Int = 21,
     val bedtimeStartMinute: Int = 0,
@@ -159,6 +160,7 @@ data class ChildProfile(
     val usageResetAtMs: Long = 0L,
     val mockingMessage: String = "Haha! Time's up! Go play outside!",
     val bedtimeMessage: String = "🌙 Bedtime! Put the tablet away & go brush your teeth! 🪥😴",
+    val parentLockMessage: String = "🔒 Locked by Mom / Dad! Please come talk to your parents! ❤️",
     val mockingStyle: MockingStyle = MockingStyle.TONGUE_OUT,
     val lockWallpaper: LockWallpaper = LockWallpaper.PINK_CHICKS,
     val soundEnabled: Boolean = true,
@@ -192,18 +194,33 @@ data class ChildProfile(
         return if (raw.isNullOrBlank()) "🌙 Bedtime! Put the tablet away & go brush your teeth! 🪥😴" else raw
     }
 
-    fun effectivePerAppUsedSecondsToday(): Map<String, Long> {
-        val today = LocalDate.now().toString()
-        return if (lastUpdatedDate == today) perAppUsedSecondsToday else emptyMap()
+    fun effectiveParentLockMessage(): String {
+        val raw: String? = parentLockMessage
+        return if (raw.isNullOrBlank()) "🔒 Locked by Mom / Dad! Please come talk to your parents! ❤️" else raw
     }
 
-    fun effectiveTopAppsSecondsToday(): Map<String, Long> {
-        val today = LocalDate.now().toString()
-        return if (lastUpdatedDate == today) topAppsSecondsToday else emptyMap()
+    fun effectivePerAppUsedSecondsToday(today: String = LocalDate.now().toString()): Map<String, Long> {
+        val raw: Map<String, Long>? = perAppUsedSecondsToday
+        return if (lastUpdatedDate == today) (raw ?: emptyMap()) else emptyMap()
+    }
+
+    fun effectiveTopAppsSecondsToday(today: String = LocalDate.now().toString()): Map<String, Long> {
+        val raw: Map<String, Long>? = topAppsSecondsToday
+        return if (lastUpdatedDate == today) (raw ?: emptyMap()) else emptyMap()
     }
 
     fun effectiveCountedPackages(): List<String> {
         val raw: List<String>? = countedPackages
+        return raw ?: emptyList()
+    }
+
+    fun effectivePerDayLimitMinutes(): Map<String, Int> {
+        val raw: Map<String, Int>? = perDayLimitMinutes
+        return raw ?: emptyMap()
+    }
+
+    fun effectiveAllowedTimeWindows(): List<AllowedTimeWindow> {
+        val raw: List<AllowedTimeWindow>? = allowedTimeWindows
         return raw ?: emptyList()
     }
 
@@ -232,18 +249,55 @@ data class ChildProfile(
         val today = LocalDate.now().toString()
         return mathRewardEnabled && mathRewardClaimedDate != today
     }
-    fun effectiveUsedSecondsToday(): Long {
-        val today = LocalDate.now().toString()
+    fun effectiveUsedSecondsToday(today: String = LocalDate.now().toString()): Long {
         return if (lastUpdatedDate == today) usedSecondsToday else 0L
     }
 
-    fun effectiveBonusMinutesToday(): Int {
-        val today = LocalDate.now().toString()
-        return if (lastUpdatedDate == today) bonusMinutesToday else 0
+    fun effectiveBonusMinutesToday(today: String = LocalDate.now().toString()): Int {
+        val bDate: String? = bonusMinutesDate
+        return if (!bDate.isNullOrBlank()) {
+            if (bDate == today) bonusMinutesToday else 0
+        } else {
+            if (lastUpdatedDate == today) bonusMinutesToday else 0
+        }
+    }
+
+    /**
+     * Returns a copy normalized to [today]:
+     * - If [lastUpdatedDate] is from a previous day, resets all per-day counters
+     *   (`usedSecondsToday`, `bonusMinutesToday`, `bonusMinutesDate`, `perAppUsedSecondsToday`,
+     *   `topAppsSecondsToday`) and stamps `lastUpdatedDate = today`.
+     * - Even if [lastUpdatedDate] is already [today], clears stale `bonusMinutesToday` if
+     *   `bonusMinutesDate` belongs to a different day.
+     */
+    fun normalizedForDate(today: String = LocalDate.now().toString()): ChildProfile {
+        val bDate: String? = bonusMinutesDate
+        if (lastUpdatedDate != today) {
+            return copy(
+                usedSecondsToday = 0L,
+                bonusMinutesToday = 0,
+                bonusMinutesDate = "",
+                perAppUsedSecondsToday = emptyMap(),
+                topAppsSecondsToday = emptyMap(),
+                lastUpdatedDate = today
+            )
+        }
+        if (!bDate.isNullOrBlank() && bDate != today && bonusMinutesToday != 0) {
+            return copy(
+                bonusMinutesToday = 0,
+                bonusMinutesDate = ""
+            )
+        }
+        return this
     }
 
     fun effectiveDailyLimitMinutes(date: LocalDate = LocalDate.now()): Int {
-        val key = when (date.dayOfWeek) {
+        val key = dayOfWeekKey(date)
+        return (effectivePerDayLimitMinutes()[key] ?: dailyLimitMinutes).coerceIn(15, 360)
+    }
+
+    companion object {
+        fun dayOfWeekKey(date: LocalDate = LocalDate.now()): String = when (date.dayOfWeek) {
             java.time.DayOfWeek.MONDAY -> "MON"
             java.time.DayOfWeek.TUESDAY -> "TUE"
             java.time.DayOfWeek.WEDNESDAY -> "WED"
@@ -252,11 +306,10 @@ data class ChildProfile(
             java.time.DayOfWeek.SATURDAY -> "SAT"
             java.time.DayOfWeek.SUNDAY -> "SUN"
         }
-        return (perDayLimitMinutes[key] ?: dailyLimitMinutes).coerceIn(15, 360)
     }
 
     fun totalAllowedSeconds(date: LocalDate = LocalDate.now()): Long {
-        return (effectiveDailyLimitMinutes(date) + effectiveBonusMinutesToday()).coerceAtLeast(1) * 60L
+        return (effectiveDailyLimitMinutes(date) + effectiveBonusMinutesToday(date.toString())).coerceAtLeast(1) * 60L
     }
 
     fun remainingSeconds(): Long {
@@ -271,6 +324,18 @@ data class ChildProfile(
 
     fun isTimeUp(): Boolean = effectiveUsedSecondsToday() >= totalAllowedSeconds()
 
+    fun effectiveWeekendBedtimeStartHour(): Int =
+        if (weekendBedtimeStartHour in 1..23) weekendBedtimeStartHour else 22
+
+    fun effectiveWeekendBedtimeEndHour(): Int =
+        if (weekendBedtimeEndHour in 1..23) weekendBedtimeEndHour else 8
+
+    fun effectiveBreakAfterMinutes(): Int =
+        if (breakAfterMinutes in 5..240) breakAfterMinutes else 60
+
+    fun effectiveBreakDurationMinutes(): Int =
+        if (breakDurationMinutes in 1..60) breakDurationMinutes else 10
+
     fun isBedtimeNow(now: LocalTime = LocalTime.now(), date: LocalDate = LocalDate.now()): Boolean {
         if (!bedtimeEnabled) return false
         val dow = date.dayOfWeek
@@ -279,8 +344,8 @@ data class ChildProfile(
         val isWeekendMorning = weekendBedtimeEnabled &&
             (dow == java.time.DayOfWeek.SATURDAY || dow == java.time.DayOfWeek.SUNDAY)
 
-        val startH = if (isWeekendEvening) weekendBedtimeStartHour else bedtimeStartHour
-        val endH = if (isWeekendMorning) weekendBedtimeEndHour else bedtimeEndHour
+        val startH = if (isWeekendEvening) effectiveWeekendBedtimeStartHour() else bedtimeStartHour
+        val endH = if (isWeekendMorning) effectiveWeekendBedtimeEndHour() else bedtimeEndHour
         val start = LocalTime.of(startH.coerceIn(0, 23), bedtimeStartMinute.coerceIn(0, 59))
         val end = LocalTime.of(endH.coerceIn(0, 23), bedtimeEndMinute.coerceIn(0, 59))
         return if (start.isAfter(end)) {
@@ -292,8 +357,9 @@ data class ChildProfile(
     }
 
     fun isOutsideAllowedWindows(now: LocalTime = LocalTime.now()): Boolean {
-        if (!allowedTimeWindowsEnabled || allowedTimeWindows.isEmpty()) return false
-        return allowedTimeWindows.none { it.contains(now) }
+        val windows = effectiveAllowedTimeWindows()
+        if (!allowedTimeWindowsEnabled || windows.isEmpty()) return false
+        return windows.none { it.contains(now) }
     }
 
     /**
@@ -315,7 +381,7 @@ data class ChildProfile(
         val dow = today.dayOfWeek
         val isWeekendMorning = weekendBedtimeEnabled &&
             (dow == java.time.DayOfWeek.SATURDAY || dow == java.time.DayOfWeek.SUNDAY)
-        val endH = (if (isWeekendMorning) weekendBedtimeEndHour else bedtimeEndHour).coerceIn(0, 23)
+        val endH = (if (isWeekendMorning) effectiveWeekendBedtimeEndHour() else bedtimeEndHour).coerceIn(0, 23)
         val endM = bedtimeEndMinute.coerceIn(0, 59)
         val todayBedtimeEndMs = today.atTime(endH, endM).atZone(zoneId).toInstant().toEpochMilli()
 
@@ -359,7 +425,7 @@ data class ChildProfile(
     }
 
     fun formattedAllowedTime(date: LocalDate = LocalDate.now()): String {
-        val totalMins = effectiveDailyLimitMinutes(date) + effectiveBonusMinutesToday()
+        val totalMins = effectiveDailyLimitMinutes(date) + effectiveBonusMinutesToday(date.toString())
         val hrs = totalMins / 60
         val remMins = totalMins % 60
         return if (hrs > 0 && remMins > 0) "${hrs}h ${remMins}m"
@@ -376,7 +442,8 @@ enum class DeviceCommandType {
     VOLUME_MUTE,
     SHOW_MESSAGE,
     RING_DEVICE,
-    UNLOCK_NOW
+    UNLOCK_NOW,
+    START_VIDEO_CALL
 }
 
 data class DeviceRemoteCommand(

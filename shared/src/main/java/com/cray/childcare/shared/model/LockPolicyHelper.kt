@@ -39,6 +39,12 @@ object LockPolicyHelper {
     ): String {
         return when {
             extraNote != null -> extraNote
+            reason == LockReason.REMOTE_LOCK && child != null -> child.effectiveParentLockMessage()
+            reason == LockReason.BEDTIME && child != null && !child.isBedtimeNow() && child.isOutsideAllowedWindows() -> {
+                val windowsText = child.effectiveAllowedTimeWindows().joinToString(", ") { it.formatted() }
+                if (windowsText.isNotBlank()) "🕒 Outside Allowed Hours! Allowed: $windowsText"
+                else "🕒 Outside Allowed Hours! Please check back during allowed play time."
+            }
             reason == LockReason.BEDTIME && child != null -> child.effectiveBedtimeMessage()
             reason == LockReason.SHORT_BREAK && child != null -> child.breakMessage.ifBlank {
                 "Break time! Drink a glass of water & exercise 5 min before continuing! 💧🤸"
@@ -62,10 +68,11 @@ object LockPolicyHelper {
         if (claimedRemotely) return remote
         val claimedLocally = local?.mathRewardClaimedDate == today || claimedLocallyInPrefs
         if (!claimedLocally) return remote
-        val mergedBonus = maxOf(remote.effectiveBonusMinutesToday(), local?.effectiveBonusMinutesToday() ?: 0)
-        return remote.copy(
+        val mergedBonus = maxOf(remote.effectiveBonusMinutesToday(today), local?.effectiveBonusMinutesToday(today) ?: 0)
+        return remote.normalizedForDate(today).copy(
             mathRewardClaimedDate = today,
             bonusMinutesToday = mergedBonus,
+            bonusMinutesDate = if (mergedBonus > 0) today else "",
             lastUpdatedDate = today
         )
     }
@@ -85,12 +92,14 @@ object LockPolicyHelper {
         skipTotalUsedIncrement: Boolean = false
     ): ChildProfile {
         if (deltaSeconds <= 0L) return current
-        val baseUsed = if (current.lastUpdatedDate == today) current.usedSecondsToday else 0L
+        val normalized = current.normalizedForDate(today)
+        val baseUsed = normalized.usedSecondsToday
         val newUsedSeconds = if (skipTotalUsedIncrement) baseUsed else baseUsed + deltaSeconds
         val newUsedMinutes = (newUsedSeconds / 60L).toInt()
-        val baseBonus = if (current.lastUpdatedDate == today) current.bonusMinutesToday else 0
-        val basePerApp = current.effectivePerAppUsedSecondsToday().toMutableMap()
-        val baseTopApps = current.effectiveTopAppsSecondsToday().toMutableMap()
+        val baseBonus = normalized.effectiveBonusMinutesToday(today)
+        val baseBonusDate = if (baseBonus > 0) today else ""
+        val basePerApp = normalized.perAppUsedSecondsToday.toMutableMap()
+        val baseTopApps = normalized.topAppsSecondsToday.toMutableMap()
 
         val validPkgs = activePackages
             .filter { it.isNotBlank() && !SystemAppFilter.isSystemOrNonUserPackage(it) }
@@ -118,9 +127,10 @@ object LockPolicyHelper {
         }
         val trimmedAppHistory = appHistory.entries.sortedByDescending { it.key }.take(365).associate { it.key to it.value }
 
-        return current.copy(
+        return normalized.copy(
             usedSecondsToday = newUsedSeconds,
             bonusMinutesToday = baseBonus,
+            bonusMinutesDate = baseBonusDate,
             perAppUsedSecondsToday = basePerApp,
             topAppsSecondsToday = baseTopApps,
             dailyHistoryMinutes = trimmedHistory,

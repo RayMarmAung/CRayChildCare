@@ -83,6 +83,7 @@ class FamilyRepository(
         private const val KEY_PEER_DEVICE_SLOTS_MAP = "peer_device_slots_map_json"
         private const val KEY_APPLIED_RESET_MAP = "applied_child_reset_ms_json"
         private const val KEY_ADMIN_APP_LOCK_ENABLED = "admin_app_lock_enabled"
+        private const val KEY_CACHED_INSTALLED_APPS = "cached_installed_apps_json"
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -143,6 +144,9 @@ class FamilyRepository(
 
     private val _devices = MutableStateFlow<List<ManagedDevice>>(emptyList())
     val devices: StateFlow<List<ManagedDevice>> = _devices.asStateFlow()
+
+    private val _cachedInstalledApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
+    val cachedInstalledApps: StateFlow<List<InstalledAppInfo>> = _cachedInstalledApps.asStateFlow()
 
     private val _logs = MutableStateFlow<List<ActivityLog>>(emptyList())
     val logs: StateFlow<List<ActivityLog>> = _logs.asStateFlow()
@@ -292,9 +296,9 @@ class FamilyRepository(
         // Immediately reflect the combined shared usage in _children so Time's Up locks right away!
         val combinedSec = getSharedUsedSecondsForChildToday(childId)
         val current = _children.value.find { it.id == childId } ?: return
-        val curSec = if (current.lastUpdatedDate == today) current.usedSecondsToday else 0L
-        if (combinedSec > curSec) {
-            val updated = current.copy(usedSecondsToday = combinedSec, lastUpdatedDate = today)
+        val normalized = current.normalizedForDate(today)
+        if (combinedSec > normalized.usedSecondsToday) {
+            val updated = normalized.copy(usedSecondsToday = combinedSec)
             _children.value = (_children.value.filterNot { it.id == updated.id } + updated)
                 .sortedBy { it.name.lowercase() }
             saveLocalChildren()
@@ -406,81 +410,103 @@ class FamilyRepository(
 
     /** Parent one-tap reset of a child's today usage back to 0m across all devices! */
     suspend fun resetChildUsageToday(child: ChildProfile) {
+        val fresh = _children.value.find { it.id == child.id } ?: child
         val today = LocalDate.now().toString()
         val now = System.currentTimeMillis()
         // Clear this child's slot bitsets from all tracked devices on Admin so old slots don't immediately re-add
         val cleanedDevices = _devices.value.map { dev ->
-            if (dev.dailyUsedSecondsByChild.containsKey(child.id) || dev.dailySlotBitsByChild.containsKey(child.id)) {
+            if (dev.dailyUsedSecondsByChild.containsKey(fresh.id) || dev.dailySlotBitsByChild.containsKey(fresh.id)) {
                 dev.copy(
-                    dailyUsedSecondsByChild = dev.dailyUsedSecondsByChild - child.id,
-                    dailySlotBitsByChild = dev.dailySlotBitsByChild - child.id
+                    dailyUsedSecondsByChild = dev.dailyUsedSecondsByChild - fresh.id,
+                    dailySlotBitsByChild = dev.dailySlotBitsByChild - fresh.id
                 )
             } else dev
         }
         _devices.value = cleanedDevices
         saveLocalDevices()
 
-        val history = child.dailyHistoryMinutes.toMutableMap().apply { put(today, 0) }
-        val resetChild = child.copy(
+        val history = fresh.dailyHistoryMinutes.toMutableMap().apply { put(today, 0) }
+        val resetChild = fresh.copy(
             usedSecondsToday = 0L,
             bonusMinutesToday = 0,
+            bonusMinutesDate = "",
             perAppUsedSecondsToday = emptyMap(),
             topAppsSecondsToday = emptyMap(),
             dailyHistoryMinutes = history,
             forceLocked = false,
+            forceLockedAtMs = 0L,
             lastUpdatedDate = today,
             usageResetAtMs = now
         )
         saveChild(resetChild)
+        unlockLinkedDevicesForChild(fresh.id)
         logActivity(
             ActivityLog(
-                childId = child.id,
-                childName = child.name,
+                childId = fresh.id,
+                childName = fresh.name,
                 deviceId = getOrCreateDeviceId(),
                 deviceName = "CRayAdmin",
                 eventType = ActivityEventType.BONUS_TIME_ADDED,
-                message = "Parent reset ${child.name}'s today usage back to 0m"
+                message = "Parent reset ${fresh.name}'s today usage back to 0m"
             )
         )
     }
 
+    /** Clears device-level remoteForceLock and fires instant UDP UNLOCK_CHILD for all devices linked to [childId]. */
+    private suspend fun unlockLinkedDevicesForChild(childId: String) {
+        _devices.value
+            .filter { it.remoteForceLock && (it.assignedChildId == childId || it.activeChildId == childId || _children.value.size == 1) }
+            .forEach { dev ->
+                updateDeviceStatus(dev.copy(remoteForceLock = false, remoteForceLockAtMs = 0L))
+            }
+        val code = getSavedFamilyCode()
+        if (code.isNotBlank()) {
+            lanSync.sendInstantActionToChildren(code, "UNLOCK_CHILD", childId)
+        }
+    }
+
     /** Star / Chore Rewards: award +1 star for chores or good behavior! */
     suspend fun awardStar(child: ChildProfile, reason: String) {
-        val updated = child.copy(starsBalance = (child.starsBalance + 1).coerceAtMost(999))
+        val fresh = _children.value.find { it.id == child.id } ?: child
+        val updated = fresh.copy(starsBalance = (fresh.starsBalance + 1).coerceAtMost(999))
         saveChild(updated)
         logActivity(
             ActivityLog(
-                childId = child.id,
-                childName = child.name,
+                childId = fresh.id,
+                childName = fresh.name,
                 deviceId = getOrCreateDeviceId(),
                 deviceName = "CRayAdmin",
                 eventType = ActivityEventType.BONUS_TIME_ADDED,
-                message = "⭐ Awarded +1 star to ${child.name}: ${reason.ifBlank { "Great job!" }}"
+                message = "⭐ Awarded +1 star to ${fresh.name}: ${reason.ifBlank { "Great job!" }}"
             )
         )
     }
 
     /** Star / Chore Rewards: redeem 1 star for +minutesPerStar bonus screen time & unlock! */
     suspend fun redeemStarForBonusTime(child: ChildProfile): Boolean {
-        if (child.starsBalance <= 0) return false
-        val bonus = child.minutesPerStar.coerceIn(5, 30)
         val today = LocalDate.now().toString()
-        val currentBonus = if (child.lastUpdatedDate == today) child.bonusMinutesToday else 0
-        val updated = child.copy(
-            starsBalance = (child.starsBalance - 1).coerceAtLeast(0),
+        val fresh = (_children.value.find { it.id == child.id } ?: child).normalizedForDate(today)
+        if (fresh.starsBalance <= 0) return false
+        val bonus = fresh.minutesPerStar.coerceIn(5, 30)
+        val currentBonus = fresh.effectiveBonusMinutesToday(today)
+        val updated = fresh.copy(
+            starsBalance = (fresh.starsBalance - 1).coerceAtLeast(0),
             bonusMinutesToday = currentBonus + bonus,
+            bonusMinutesDate = today,
             forceLocked = false,
+            forceLockedAtMs = 0L,
             lastUpdatedDate = today
         )
         saveChild(updated)
+        unlockLinkedDevicesForChild(fresh.id)
         logActivity(
             ActivityLog(
-                childId = child.id,
-                childName = child.name,
+                childId = fresh.id,
+                childName = fresh.name,
                 deviceId = getOrCreateDeviceId(),
                 deviceName = "CRayAdmin",
                 eventType = ActivityEventType.BONUS_TIME_ADDED,
-                message = "⭐ Redeemed 1 star for +${bonus}m bonus time for ${child.name}!"
+                message = "⭐ Redeemed 1 star for +${bonus}m bonus time for ${fresh.name}!"
             )
         )
         return true
@@ -512,8 +538,7 @@ class FamilyRepository(
                         applyCloudFetchedChildren(c)
                     }
                     if (d.isNotEmpty() || isAdminHost) {
-                        _devices.value = d
-                        saveLocalDevices()
+                        applyCloudFetchedDevices(d)
                     }
                     if (l.isNotEmpty()) {
                         _logs.value = l
@@ -605,8 +630,10 @@ class FamilyRepository(
         val existing = _children.value.find { it.id == req.childId } ?: return
         if (existing.mathRewardClaimedDate == req.claimedDate) return
         val rewardMins = req.rewardMinutes.coerceIn(5, 30)
-        val updated = existing.copy(
-            bonusMinutesToday = existing.effectiveBonusMinutesToday() + rewardMins,
+        val normalized = existing.normalizedForDate(req.claimedDate)
+        val updated = normalized.copy(
+            bonusMinutesToday = normalized.effectiveBonusMinutesToday(req.claimedDate) + rewardMins,
+            bonusMinutesDate = req.claimedDate,
             mathRewardClaimedDate = req.claimedDate,
             forceLocked = false,
             lastUpdatedDate = req.claimedDate
@@ -651,32 +678,39 @@ class FamilyRepository(
                     )
                     // Normal sync: preserve max today usage so stale Cloud snapshots NEVER wipe Shared Today back to 0!
                     lc.lastUpdatedDate == today && rc.lastUpdatedDate == today -> {
-                        val bestUsedSec = maxOf(rc.usedSecondsToday, lc.usedSecondsToday)
-                        val mergedHistory = rc.dailyHistoryMinutes.toMutableMap().apply {
-                            lc.dailyHistoryMinutes.forEach { (date, mins) ->
+                        val nrc = rc.normalizedForDate(today)
+                        val nlc = lc.normalizedForDate(today)
+                        val bestUsedSec = maxOf(nrc.usedSecondsToday, nlc.usedSecondsToday)
+                        val mergedHistory = nrc.dailyHistoryMinutes.toMutableMap().apply {
+                            nlc.dailyHistoryMinutes.forEach { (date, mins) ->
                                 put(date, maxOf(get(date) ?: 0, mins))
                             }
                             put(today, maxOf(get(today) ?: 0, (bestUsedSec / 60L).toInt()))
                         }
-                        rc.copy(
+                        nrc.copy(
                             usedSecondsToday = bestUsedSec,
-                            topAppsSecondsToday = mergeMaxLongMaps(rc.topAppsSecondsToday, lc.topAppsSecondsToday),
-                            perAppUsedSecondsToday = mergeMaxLongMaps(rc.perAppUsedSecondsToday, lc.perAppUsedSecondsToday),
+                            topAppsSecondsToday = mergeMaxLongMaps(nrc.topAppsSecondsToday, nlc.topAppsSecondsToday),
+                            perAppUsedSecondsToday = mergeMaxLongMaps(nrc.perAppUsedSecondsToday, nlc.perAppUsedSecondsToday),
                             dailyHistoryMinutes = mergedHistory
                         )
                     }
                     lc.lastUpdatedDate == today && rc.lastUpdatedDate != today -> {
-                        val bestUsedSec = lc.usedSecondsToday
-                        val mergedHistory = rc.dailyHistoryMinutes.toMutableMap().apply {
-                            lc.dailyHistoryMinutes.forEach { (date, mins) ->
+                        val nrc = rc.normalizedForDate(today)
+                        val nlc = lc.normalizedForDate(today)
+                        val bestUsedSec = nlc.usedSecondsToday
+                        val todayBonus = nlc.effectiveBonusMinutesToday(today)
+                        val mergedHistory = nrc.dailyHistoryMinutes.toMutableMap().apply {
+                            nlc.dailyHistoryMinutes.forEach { (date, mins) ->
                                 put(date, maxOf(get(date) ?: 0, mins))
                             }
                             put(today, maxOf(get(today) ?: 0, (bestUsedSec / 60L).toInt()))
                         }
-                        rc.copy(
+                        nrc.copy(
                             usedSecondsToday = bestUsedSec,
-                            topAppsSecondsToday = lc.topAppsSecondsToday,
-                            perAppUsedSecondsToday = lc.perAppUsedSecondsToday,
+                            bonusMinutesToday = todayBonus,
+                            bonusMinutesDate = if (todayBonus > 0) today else "",
+                            topAppsSecondsToday = nlc.topAppsSecondsToday,
+                            perAppUsedSecondsToday = nlc.perAppUsedSecondsToday,
                             dailyHistoryMinutes = mergedHistory,
                             lastUpdatedDate = today
                         )
@@ -1014,10 +1048,11 @@ class FamilyRepository(
                             val sharedLocalSec = getSharedUsedSecondsForChildToday(sc.id)
                             val pending = pendingLanTimeDeltas[sc.id]?.first ?: 0L
                             val withUsage = if (sc.lastUpdatedDate == todayStr) {
-                                val effectiveSec = maxOf(sc.usedSecondsToday + pending, sharedLocalSec)
-                                sc.copy(usedSecondsToday = effectiveSec)
+                                val normalizedSc = sc.normalizedForDate(todayStr)
+                                val effectiveSec = maxOf(normalizedSc.usedSecondsToday + pending, sharedLocalSec)
+                                normalizedSc.copy(usedSecondsToday = effectiveSec)
                             } else if (sharedLocalSec > 0L) {
-                                sc.copy(usedSecondsToday = sharedLocalSec, lastUpdatedDate = todayStr)
+                                sc.normalizedForDate(todayStr).copy(usedSecondsToday = sharedLocalSec)
                             } else {
                                 sc
                             }
@@ -1077,13 +1112,37 @@ class FamilyRepository(
                         profilePhotoBase64 = doc.getString("profilePhotoBase64") ?: "",
                         profilePhotoUpdatedAtMs = doc.getLong("profilePhotoUpdatedAtMs") ?: 0L,
                         dailyLimitMinutes = (doc.getLong("dailyLimitMinutes") ?: 60L).toInt(),
+                        perDayLimitMinutes = (doc.get("perDayLimitMinutes") as? Map<*, *>)
+                            ?.mapNotNull { (k, v) ->
+                                val key = k as? String ?: return@mapNotNull null
+                                val value = (v as? Number)?.toInt() ?: return@mapNotNull null
+                                key to value
+                            }?.toMap() ?: emptyMap(),
                         usedSecondsToday = doc.getLong("usedSecondsToday") ?: 0L,
                         bonusMinutesToday = (doc.getLong("bonusMinutesToday") ?: 0L).toInt(),
+                        bonusMinutesDate = doc.getString("bonusMinutesDate") ?: "",
                         bedtimeEnabled = doc.getBoolean("bedtimeEnabled") ?: true,
                         bedtimeStartHour = (doc.getLong("bedtimeStartHour") ?: 21L).toInt(),
                         bedtimeStartMinute = (doc.getLong("bedtimeStartMinute") ?: 0L).toInt(),
                         bedtimeEndHour = (doc.getLong("bedtimeEndHour") ?: 7L).toInt(),
                         bedtimeEndMinute = (doc.getLong("bedtimeEndMinute") ?: 0L).toInt(),
+                        weekendBedtimeEnabled = doc.getBoolean("weekendBedtimeEnabled") ?: false,
+                        weekendBedtimeStartHour = (doc.getLong("weekendBedtimeStartHour") ?: 22L).toInt(),
+                        weekendBedtimeEndHour = (doc.getLong("weekendBedtimeEndHour") ?: 8L).toInt(),
+                        allowedTimeWindowsEnabled = doc.getBoolean("allowedTimeWindowsEnabled") ?: false,
+                        allowedTimeWindows = (doc.get("allowedTimeWindows") as? List<*>)
+                            ?.mapNotNull { item ->
+                                val m = item as? Map<*, *> ?: return@mapNotNull null
+                                com.cray.childcare.shared.model.AllowedTimeWindow(
+                                    startHour = (m["startHour"] as? Number)?.toInt() ?: 7,
+                                    startMinute = (m["startMinute"] as? Number)?.toInt() ?: 0,
+                                    endHour = (m["endHour"] as? Number)?.toInt() ?: 10,
+                                    endMinute = (m["endMinute"] as? Number)?.toInt() ?: 0
+                                )
+                            } ?: emptyList(),
+                        starsBalance = (doc.getLong("starsBalance") ?: 0L).toInt(),
+                        minutesPerStar = (doc.getLong("minutesPerStar") ?: 10L).toInt(),
+                        usageResetAtMs = doc.getLong("usageResetAtMs") ?: 0L,
                         forceLocked = doc.getBoolean("forceLocked") ?: false,
                         forceLockedAtMs = doc.getLong("forceLockedAtMs") ?: 0L,
                         studyModeUntilMs = doc.getLong("studyModeUntilMs") ?: 0L,
@@ -1094,6 +1153,8 @@ class FamilyRepository(
                         mockingMessage = doc.getString("mockingMessage") ?: "Haha! Time's up! Go play outside!",
                         bedtimeMessage = doc.getString("bedtimeMessage")
                             ?: "🌙 Bedtime! Put the tablet away & go brush your teeth! 🪥😴",
+                        parentLockMessage = doc.getString("parentLockMessage")
+                            ?: "🔒 Locked by Mom / Dad! Please come talk to your parents! ❤️",
                         mockingStyle = runCatching {
                             MockingStyle.valueOf(doc.getString("mockingStyle") ?: MockingStyle.TONGUE_OUT.name)
                         }.getOrDefault(MockingStyle.TONGUE_OUT),
@@ -1222,6 +1283,7 @@ class FamilyRepository(
                 }
             } ?: emptyList()
             _devices.value = list.sortedWith(compareBy<ManagedDevice>({ it.deviceName.lowercase() }, { it.deviceId }))
+            cacheInstalledAppsFromDevices(_devices.value)
         }
 
         logsListener = familyDoc.collection("logs")
@@ -1300,20 +1362,21 @@ class FamilyRepository(
     suspend fun saveChild(child: ChildProfile) {
         val code = getSavedFamilyCode()
         if (code.isBlank()) return
+        val normalizedChild = child.normalizedForDate(LocalDate.now().toString())
 
         val db = firestore
         if (db == null) {
             if (isAdminHost) {
                 lastLocalChildSaveAtMs = System.currentTimeMillis()
             }
-            val updated = _children.value.filterNot { it.id == child.id } + child
+            val updated = _children.value.filterNot { it.id == normalizedChild.id } + normalizedChild
             _children.value = updated.sortedBy { it.name.lowercase() }
             saveLocalChildren()
             markAdminStateChangedAndBroadcast()
             val cloudUrl = activeCloudUrl()
             if (cloudUrl.isNotBlank()) {
                 bgScope.launch {
-                    val res = cloudRestSync.putChild(cloudUrl, code, child)
+                    val res = cloudRestSync.putChild(cloudUrl, code, normalizedChild)
                     _cloudRestConnected.value = res.ok
                     if (!res.ok && res.error != null) _syncStatusMessage.value = res.error
                 }
@@ -1330,14 +1393,31 @@ class FamilyRepository(
             "avatarColorHex" to child.avatarColorHex,
             "profilePhotoBase64" to child.profilePhotoBase64.orEmpty(),
             "profilePhotoUpdatedAtMs" to child.profilePhotoUpdatedAtMs,
-            "dailyLimitMinutes" to child.dailyLimitMinutes,
-            "usedSecondsToday" to child.effectiveUsedSecondsToday(),
-            "bonusMinutesToday" to child.effectiveBonusMinutesToday(),
+            "dailyLimitMinutes" to normalizedChild.dailyLimitMinutes,
+            "perDayLimitMinutes" to normalizedChild.effectivePerDayLimitMinutes(),
+            "usedSecondsToday" to normalizedChild.effectiveUsedSecondsToday(),
+            "bonusMinutesToday" to normalizedChild.effectiveBonusMinutesToday(),
+            "bonusMinutesDate" to normalizedChild.bonusMinutesDate,
             "bedtimeEnabled" to child.bedtimeEnabled,
             "bedtimeStartHour" to child.bedtimeStartHour,
             "bedtimeStartMinute" to child.bedtimeStartMinute,
-            "bedtimeEndHour" to child.bedtimeEndHour,
-            "bedtimeEndMinute" to child.bedtimeEndMinute,
+            "bedtimeEndHour" to normalizedChild.bedtimeEndHour,
+            "bedtimeEndMinute" to normalizedChild.bedtimeEndMinute,
+            "weekendBedtimeEnabled" to normalizedChild.weekendBedtimeEnabled,
+            "weekendBedtimeStartHour" to normalizedChild.weekendBedtimeStartHour,
+            "weekendBedtimeEndHour" to normalizedChild.weekendBedtimeEndHour,
+            "allowedTimeWindowsEnabled" to normalizedChild.allowedTimeWindowsEnabled,
+            "allowedTimeWindows" to normalizedChild.allowedTimeWindows.map { w ->
+                mapOf(
+                    "startHour" to w.startHour,
+                    "startMinute" to w.startMinute,
+                    "endHour" to w.endHour,
+                    "endMinute" to w.endMinute
+                )
+            },
+            "starsBalance" to normalizedChild.starsBalance,
+            "minutesPerStar" to normalizedChild.minutesPerStar,
+            "usageResetAtMs" to normalizedChild.usageResetAtMs,
             "forceLocked" to child.forceLocked,
             "forceLockedAtMs" to child.forceLockedAtMs,
             "studyModeUntilMs" to child.studyModeUntilMs,
@@ -1345,7 +1425,8 @@ class FamilyRepository(
             "familyModeMessage" to child.familyModeMessage,
             "autoBlockNewApps" to child.autoBlockNewApps,
             "mockingMessage" to child.mockingMessage,
-            "bedtimeMessage" to child.effectiveBedtimeMessage(),
+            "bedtimeMessage" to normalizedChild.effectiveBedtimeMessage(),
+            "parentLockMessage" to normalizedChild.effectiveParentLockMessage(),
             "mockingStyle" to child.mockingStyle.name,
             "lockWallpaper" to child.lockWallpaper.name,
             "soundEnabled" to child.soundEnabled,
@@ -1433,6 +1514,7 @@ class FamilyRepository(
         if (code.isBlank() || deltaSeconds <= 0L) return
         val today = LocalDate.now().toString()
         val current = _children.value.find { it.id == childId }
+        val isDayRollover = current != null && current.lastUpdatedDate != today
         val resolvedPkgs = activePackages
             .filter { it.isNotBlank() && !SystemAppFilter.isSystemOrNonUserPackage(it) }
             .ifEmpty {
@@ -1497,7 +1579,9 @@ class FamilyRepository(
                             topAppsSecondsToday = updatedChild.topAppsSecondsToday,
                             dailyHistoryMinutes = updatedChild.dailyHistoryMinutes,
                             dailyAppHistoryMinutes = updatedChild.dailyAppHistoryMinutes,
-                            lastUpdatedDate = updatedChild.lastUpdatedDate
+                            lastUpdatedDate = updatedChild.lastUpdatedDate,
+                            bonusMinutesToday = if (isDayRollover) 0 else null,
+                            bonusMinutesDate = if (isDayRollover) "" else null
                         )
                     }
                 }
@@ -1518,6 +1602,7 @@ class FamilyRepository(
                 mapOf(
                     "usedSecondsToday" to deltaSeconds,
                     "bonusMinutesToday" to 0,
+                    "bonusMinutesDate" to "",
                     "perAppUsedSecondsToday" to newPerApp,
                     "topAppsSecondsToday" to newTopApps,
                     "dailyHistoryMinutes" to history,
@@ -1552,13 +1637,14 @@ class FamilyRepository(
     }
 
     suspend fun claimMathReward(child: ChildProfile, solvedQuestion: String) {
-        val fresh = _children.value.find { it.id == child.id } ?: child
-        if (!fresh.canClaimMathRewardToday() || isMathRewardClaimedLocallyToday(fresh.id)) return
         val today = LocalDate.now().toString()
+        val fresh = (_children.value.find { it.id == child.id } ?: child).normalizedForDate(today)
+        if (!fresh.canClaimMathRewardToday() || isMathRewardClaimedLocallyToday(fresh.id)) return
         val rewardMins = fresh.mathRewardMinutes.coerceIn(5, 30)
         markMathRewardClaimedLocallyToday(fresh.id)
         val updated = fresh.copy(
-            bonusMinutesToday = fresh.effectiveBonusMinutesToday() + rewardMins,
+            bonusMinutesToday = fresh.effectiveBonusMinutesToday(today) + rewardMins,
+            bonusMinutesDate = today,
             mathRewardClaimedDate = today,
             forceLocked = false,
             lastUpdatedDate = today
@@ -1594,20 +1680,25 @@ class FamilyRepository(
     }
 
     suspend fun addBonusMinutes(child: ChildProfile, minutes: Int) {
-        val updated = child.copy(
-            bonusMinutesToday = child.effectiveBonusMinutesToday() + minutes,
+        val today = LocalDate.now().toString()
+        val fresh = (_children.value.find { it.id == child.id } ?: child).normalizedForDate(today)
+        val updated = fresh.copy(
+            bonusMinutesToday = fresh.effectiveBonusMinutesToday(today) + minutes,
+            bonusMinutesDate = today,
             forceLocked = false,
-            lastUpdatedDate = LocalDate.now().toString()
+            forceLockedAtMs = 0L,
+            lastUpdatedDate = today
         )
         saveChild(updated)
+        unlockLinkedDevicesForChild(fresh.id)
         logActivity(
             ActivityLog(
-                childId = child.id,
-                childName = child.name,
+                childId = fresh.id,
+                childName = fresh.name,
                 deviceId = getOrCreateDeviceId(),
                 deviceName = "Parent Admin",
                 eventType = ActivityEventType.BONUS_TIME_ADDED,
-                message = "Added +$minutes min bonus time for ${child.name}"
+                message = "Added +$minutes min bonus time for ${fresh.name}"
             )
         )
     }
@@ -1705,10 +1796,12 @@ class FamilyRepository(
         }
     }
 
-    suspend fun setChildForceLock(child: ChildProfile, locked: Boolean) {
+    suspend fun setChildForceLock(child: ChildProfile, locked: Boolean, parentMessage: String? = null) {
+        val fresh = _children.value.find { it.id == child.id } ?: child
         val lockTs = if (locked) System.currentTimeMillis() else 0L
         // 1. Update Admin state FIRST so any immediate child /sync poll sees the new state!
-        saveChild(child.copy(forceLocked = locked, forceLockedAtMs = lockTs))
+        val updatedMsg = if (locked && !parentMessage.isNullOrBlank()) parentMessage.trim() else fresh.effectiveParentLockMessage()
+        saveChild(fresh.copy(forceLocked = locked, forceLockedAtMs = lockTs, parentLockMessage = updatedMsg))
         if (!locked) {
             // Also clear remoteForceLock and send UNLOCK_NOW command so Bedtime / Time's Up locks unlock over Cloud & Wi-Fi!
             _devices.value
@@ -2002,6 +2095,7 @@ class FamilyRepository(
                 assignedChildId = existing.assignedChildId,
                 assignedChildName = existing.assignedChildName,
                 latestCommand = existing.latestCommand,
+                installedApps = incoming.installedApps.ifEmpty { existing.installedApps },
                 dailyUsageDate = today,
                 dailyUsedSecondsByChild = mergedDailyMap,
                 dailySlotBitsByChild = mergedSlotMap
@@ -2048,14 +2142,14 @@ class FamilyRepository(
                 todayDevices.maxOfOrNull { it.dailyUsedSecondsByChild[child.id] ?: 0L } ?: 0L
             }
 
-            val currentSec = if (child.lastUpdatedDate == today) child.usedSecondsToday else 0L
-            if (authoritativeSec > currentSec) {
+            val normalized = child.normalizedForDate(today)
+            if (authoritativeSec > normalized.usedSecondsToday) {
                 changed = true
                 val newMins = (authoritativeSec / 60L).toInt()
-                val history = child.dailyHistoryMinutes.toMutableMap()
+                val history = normalized.dailyHistoryMinutes.toMutableMap()
                 history[today] = newMins
                 val trimmed = history.entries.sortedByDescending { it.key }.take(14).associate { it.key to it.value }
-                child.copy(
+                normalized.copy(
                     usedSecondsToday = authoritativeSec,
                     dailyHistoryMinutes = trimmed,
                     lastUpdatedDate = today
@@ -2188,6 +2282,14 @@ class FamilyRepository(
                 .getOrDefault(emptyList())
         }
 
+        val cachedAppsJson = prefs.getString(KEY_CACHED_INSTALLED_APPS, null)
+        if (cachedAppsJson != null) {
+            val type = object : TypeToken<List<InstalledAppInfo>>() {}.type
+            _cachedInstalledApps.value = runCatching<List<InstalledAppInfo>> { gson.fromJson(cachedAppsJson, type) }
+                .getOrDefault(emptyList())
+        }
+        cacheInstalledAppsFromDevices(_devices.value)
+
         val logsJson = prefs.getString(KEY_LOCAL_LOGS, null)
         if (logsJson != null) {
             val type = object : TypeToken<List<ActivityLog>>() {}.type
@@ -2257,21 +2359,24 @@ class FamilyRepository(
 
     /** Parent approves or denies a child's pending "Ask for More Time" request. */
     suspend fun respondToTimeRequest(child: ChildProfile, approve: Boolean) {
-        val req = child.latestTimeRequest ?: return
+        val fresh = _children.value.find { it.id == child.id } ?: child
+        val req = fresh.latestTimeRequest ?: child.latestTimeRequest ?: return
         val updatedReq = req.copy(
             status = if (approve) TimeRequestStatus.APPROVED else TimeRequestStatus.DENIED
         )
         val today = LocalDate.now().toString()
         val updatedChild = if (approve) {
-            child.copy(
-                bonusMinutesToday = child.effectiveBonusMinutesToday() + req.requestedMinutes,
+            val normalized = fresh.normalizedForDate(today)
+            normalized.copy(
+                bonusMinutesToday = normalized.effectiveBonusMinutesToday(today) + req.requestedMinutes,
+                bonusMinutesDate = today,
                 forceLocked = false,
                 forceLockedAtMs = 0L,
                 latestTimeRequest = updatedReq,
                 lastUpdatedDate = today
             )
         } else {
-            child.copy(latestTimeRequest = updatedReq)
+            fresh.copy(latestTimeRequest = updatedReq)
         }
         saveChild(updatedChild)
         if (approve) {
@@ -2364,6 +2469,20 @@ class FamilyRepository(
 
     private fun saveLocalDevices() {
         prefs.edit().putString(KEY_LOCAL_DEVICES, gson.toJson(_devices.value)).apply()
+        cacheInstalledAppsFromDevices(_devices.value)
+    }
+
+    private fun cacheInstalledAppsFromDevices(deviceList: List<ManagedDevice>) {
+        val incoming = deviceList.flatMap { it.installedApps }.filter { it.packageName.isNotBlank() }
+        if (incoming.isEmpty()) return
+        val merged = LinkedHashMap<String, InstalledAppInfo>()
+        _cachedInstalledApps.value.forEach { merged[it.packageName] = it }
+        incoming.forEach { merged[it.packageName] = it }
+        val sorted = merged.values.sortedBy { it.appName.lowercase() }
+        if (sorted != _cachedInstalledApps.value) {
+            _cachedInstalledApps.value = sorted
+            prefs.edit().putString(KEY_CACHED_INSTALLED_APPS, gson.toJson(sorted)).apply()
+        }
     }
 
     private fun saveLocalLogs() {

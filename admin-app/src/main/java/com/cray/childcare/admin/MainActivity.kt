@@ -181,6 +181,7 @@ private fun AdminAppRoot() {
 
     val children by repository.children.collectAsState()
     val devices by repository.devices.collectAsState()
+    val cachedInstalledApps by repository.cachedInstalledApps.collectAsState()
     val logs by repository.logs.collectAsState()
     val settings by repository.settings.collectAsState()
     val cloudRestConnected by repository.cloudRestConnected.collectAsState()
@@ -1008,9 +1009,9 @@ private fun AdminAppRoot() {
                     children = children,
                     devices = devices,
                     onExtendTime = { extendingChild = it },
-                    onToggleLock = { child, targetLocked ->
+                    onToggleLock = { child, targetLocked, lockReasonMsg ->
                         scope.launch {
-                            repository.setChildForceLock(child, targetLocked)
+                            repository.setChildForceLock(child, targetLocked, lockReasonMsg)
                         }
                     },
                     onEdit = { editingChild = it },
@@ -1095,6 +1096,30 @@ private fun AdminAppRoot() {
                         }
                     },
                     onVoiceCall = { child, device -> callingTarget = child to device },
+                    onVideoCall = { device ->
+                        if (repository.isWifiOnlyMode()) {
+                            Toast.makeText(
+                                context,
+                                "Turn off Wi-Fi Only Mode in Settings to use Live Video Call",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            val callId = java.util.UUID.randomUUID().toString()
+                            scope.launch {
+                                repository.sendDeviceCommand(device, DeviceCommandType.START_VIDEO_CALL, callId)
+                            }
+                            context.startActivity(
+                                com.cray.childcare.shared.ui.VideoCallActivity.createIntent(
+                                    context = context,
+                                    callId = callId,
+                                    familyCode = familyCode,
+                                    cloudUrl = repository.getSavedCloudSyncUrl(),
+                                    isCaller = true,
+                                    peerName = device.deviceName
+                                )
+                            )
+                        }
+                    },
                     onSendCommand = { device, cmdType, msg ->
                         scope.launch {
                             repository.sendDeviceCommand(device, cmdType, msg)
@@ -1106,6 +1131,7 @@ private fun AdminAppRoot() {
                                 DeviceCommandType.SHOW_MESSAGE -> "Message sent to ${device.deviceName}!"
                                 DeviceCommandType.RING_DEVICE -> "🔔 Ringing ${device.deviceName} (even if muted)!"
                                 DeviceCommandType.UNLOCK_NOW -> "Unlocked ${device.deviceName} (15m override)"
+                                DeviceCommandType.START_VIDEO_CALL -> "📹 Starting Video Call with ${device.deviceName}..."
                                 DeviceCommandType.NONE -> ""
                             }
                             if (label.isNotBlank()) {
@@ -1118,11 +1144,20 @@ private fun AdminAppRoot() {
                 AdminTab.ACTIVITY -> ActivityAndReportsTab(
                     children = children,
                     devices = devices,
+                    cachedInstalledApps = cachedInstalledApps,
                     logs = logs,
                     onLowerLimit = { child, deltaMins ->
                         scope.launch {
-                            val nextLimit = (child.dailyLimitMinutes - deltaMins).coerceAtLeast(15)
-                            repository.saveChild(child.copy(dailyLimitMinutes = nextLimit))
+                            val todayKey = ChildProfile.dayOfWeekKey()
+                            val perDay = child.effectivePerDayLimitMinutes()
+                            val currentTodayLimit = child.effectiveDailyLimitMinutes()
+                            val nextLimit = (currentTodayLimit - deltaMins).coerceAtLeast(15)
+                            val updatedChild = if (perDay.isNotEmpty()) {
+                                child.copy(perDayLimitMinutes = perDay + (todayKey to nextLimit))
+                            } else {
+                                child.copy(dailyLimitMinutes = nextLimit)
+                            }
+                            repository.saveChild(updatedChild)
                             Toast.makeText(
                                 context,
                                 "Lowered ${child.name}'s daily limit to ${nextLimit}m!",
@@ -1200,7 +1235,44 @@ private fun AdminAppRoot() {
             onDismiss = { editingChild = null },
             onSave = { updated ->
                 scope.launch {
-                    repository.saveChild(updated)
+                    val live = children.find { it.id == updated.id }
+                    val merged = if (live != null) {
+                        live.copy(
+                            name = updated.name,
+                            profilePhotoBase64 = updated.profilePhotoBase64,
+                            profilePhotoUpdatedAtMs = updated.profilePhotoUpdatedAtMs,
+                            dailyLimitMinutes = updated.dailyLimitMinutes,
+                            perDayLimitMinutes = updated.perDayLimitMinutes,
+                            bedtimeEnabled = updated.bedtimeEnabled,
+                            bedtimeStartHour = updated.bedtimeStartHour,
+                            bedtimeEndHour = updated.bedtimeEndHour,
+                            weekendBedtimeEnabled = updated.weekendBedtimeEnabled,
+                            weekendBedtimeStartHour = updated.weekendBedtimeStartHour,
+                            weekendBedtimeEndHour = updated.weekendBedtimeEndHour,
+                            minutesPerStar = updated.minutesPerStar,
+                            allowedTimeWindowsEnabled = updated.allowedTimeWindowsEnabled,
+                            allowedTimeWindows = updated.allowedTimeWindows,
+                            mockingStyle = updated.mockingStyle,
+                            lockWallpaper = updated.lockWallpaper,
+                            mockingMessage = updated.mockingMessage,
+                            bedtimeMessage = updated.bedtimeMessage,
+                            parentLockMessage = updated.parentLockMessage,
+                            soundEnabled = updated.soundEnabled,
+                            warningMinutesBeforeLock = updated.warningMinutesBeforeLock,
+                            cameraCoverLockEnabled = updated.cameraCoverLockEnabled,
+                            autoBlockNewApps = updated.autoBlockNewApps,
+                            breakEnabled = updated.breakEnabled,
+                            breakAfterMinutes = updated.breakAfterMinutes,
+                            breakDurationMinutes = updated.breakDurationMinutes,
+                            breakMessage = updated.breakMessage,
+                            mathRewardEnabled = updated.mathRewardEnabled,
+                            mathRewardMinutes = updated.mathRewardMinutes,
+                            mathDifficulty = updated.mathDifficulty,
+                            rewardMode = updated.rewardMode,
+                            reviewSheet = updated.reviewSheet
+                        )
+                    } else updated
+                    repository.saveChild(merged)
                     editingChild = null
                 }
             }
@@ -1233,8 +1305,9 @@ private fun AdminAppRoot() {
     }
 
     managingAppsChild?.let { child ->
-        val allDeviceApps = remember(devices) {
-            devices.flatMap { it.installedApps }
+        val allDeviceApps = remember(devices, cachedInstalledApps) {
+            (devices.flatMap { it.installedApps } + cachedInstalledApps)
+                .filter { it.packageName.isNotBlank() }
                 .distinctBy { it.packageName }
                 .sortedBy { it.appName.lowercase() }
         }
@@ -1244,8 +1317,9 @@ private fun AdminAppRoot() {
             onDismiss = { managingAppsChild = null },
             onSave = { blocked, allowed, counted, limits ->
                 scope.launch {
+                    val live = children.find { it.id == child.id } ?: child
                     repository.saveChild(
-                        child.copy(
+                        live.copy(
                             blockedPackages = blocked,
                             allowedPackages = allowed,
                             countedPackages = counted,
@@ -1267,21 +1341,24 @@ private fun AdminAppRoot() {
         QuickLockMessageDialog(
             child = child,
             onDismiss = { messagingChild = null },
-            onSend = { newText, isBedtimeMsg, lockNow ->
+            onSend = { newText, msgType, lockNow ->
                 scope.launch {
-                    repository.saveChild(
-                        child.copy(
-                            mockingMessage = if (isBedtimeMsg) child.mockingMessage else newText,
-                            bedtimeMessage = if (isBedtimeMsg) newText else child.effectiveBedtimeMessage(),
-                            forceLocked = if (lockNow) true else child.forceLocked,
-                            forceLockedAtMs = if (lockNow) System.currentTimeMillis() else child.forceLockedAtMs
-                        )
-                    )
+                    val live = children.find { it.id == child.id } ?: child
+                    val updatedMsg = when (msgType) {
+                        1 -> live.copy(bedtimeMessage = newText)
+                        2 -> live.copy(parentLockMessage = newText)
+                        else -> live.copy(mockingMessage = newText)
+                    }
+                    repository.saveChild(updatedMsg)
+                    if (lockNow) {
+                        repository.setChildForceLock(updatedMsg, true, if (msgType == 2) newText else null)
+                    }
                     Toast.makeText(
                         context,
                         when {
                             lockNow -> "Locked & sent message to ${child.name}!"
-                            isBedtimeMsg -> "Bedtime lock message updated for ${child.name}!"
+                            msgType == 1 -> "Bedtime lock message updated for ${child.name}!"
+                            msgType == 2 -> "Parent lock message updated for ${child.name}!"
                             else -> "Daily limit lock message updated for ${child.name}!"
                         },
                         Toast.LENGTH_SHORT
@@ -1613,7 +1690,7 @@ private fun ChildrenTab(
     children: List<ChildProfile>,
     devices: List<ManagedDevice>,
     onExtendTime: (ChildProfile) -> Unit,
-    onToggleLock: (ChildProfile, Boolean) -> Unit,
+    onToggleLock: (ChildProfile, Boolean, String?) -> Unit,
     onEdit: (ChildProfile) -> Unit,
     onDelete: (ChildProfile) -> Unit,
     onManageBlockedApps: (ChildProfile) -> Unit,
@@ -1702,8 +1779,11 @@ private fun ChildrenTab(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                val daySuffix = if (child.effectivePerDayLimitMinutes().isNotEmpty()) {
+                                    " (${ChildProfile.dayOfWeekKey().lowercase().replaceFirstChar { it.uppercase() }})"
+                                } else ""
                                 Text(
-                                    "Shared today: ${child.formattedUsedTime()} / ${child.formattedAllowedTime()}",
+                                    "Shared today: ${child.formattedUsedTime()} / ${child.formattedAllowedTime()}$daySuffix",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                             }
@@ -1786,10 +1866,18 @@ private fun ChildrenTab(
                             "Face not enrolled yet — tap Face to enroll"
                         } else {
                             "Face enrolled (${child.faceEmbeddings.size} samples) • Bedtime: ${
-                                if (child.bedtimeEnabled) "%02d:%02d–%02d:%02d".format(
-                                    child.bedtimeStartHour, child.bedtimeStartMinute,
-                                    child.bedtimeEndHour, child.bedtimeEndMinute
-                                ) else "Off"
+                                if (child.bedtimeEnabled) {
+                                    val base = "%02d:%02d–%02d:%02d".format(
+                                        child.bedtimeStartHour, child.bedtimeStartMinute,
+                                        child.bedtimeEndHour, child.bedtimeEndMinute
+                                    )
+                                    if (child.weekendBedtimeEnabled) {
+                                        "$base (Wknd %02d:00–%02d:00)".format(
+                                            child.effectiveWeekendBedtimeStartHour(),
+                                            child.effectiveWeekendBedtimeEndHour()
+                                        )
+                                    } else base
+                                } else "Off"
                             }"
                         },
                         style = MaterialTheme.typography.labelSmall,
@@ -1973,6 +2061,9 @@ private fun ChildrenTab(
     }
 
     confirmChildLock?.let { (targetChild, targetLocked, hasOnline) ->
+        var lockMsg by remember(targetChild.id, targetLocked) {
+            mutableStateOf(targetChild.effectiveParentLockMessage())
+        }
         AlertDialog(
             onDismissRequest = { confirmChildLock = null },
             title = {
@@ -1982,10 +2073,21 @@ private fun ChildrenTab(
                 )
             },
             text = {
-                Text(
-                    if (targetLocked) "Lock ${targetChild.name}'s devices right now?"
-                    else "Unlock ${targetChild.name}'s devices right now?"
-                )
+                if (targetLocked) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Lock ${targetChild.name}'s devices right now with this message:")
+                        OutlinedTextField(
+                            value = lockMsg,
+                            onValueChange = { lockMsg = it },
+                            label = { Text("🔒 Parent Lock Message", style = MaterialTheme.typography.labelSmall) },
+                            minLines = 2,
+                            maxLines = 3,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                } else {
+                    Text("Unlock ${targetChild.name}'s devices right now?")
+                }
             },
             confirmButton = {
                 Button(
@@ -1994,7 +2096,7 @@ private fun ChildrenTab(
                         if (hasOnline) {
                             pendingChildLock = pendingChildLock + (targetChild.id to (targetLocked to System.currentTimeMillis()))
                         }
-                        onToggleLock(targetChild, targetLocked)
+                        onToggleLock(targetChild, targetLocked, if (targetLocked) lockMsg.trim().ifBlank { null } else null)
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (targetLocked) MaterialTheme.colorScheme.error else Color(0xFF2E7D32)
@@ -2022,6 +2124,7 @@ private fun DevicesTab(
     onUpdateDeviceMode: (ManagedDevice, Boolean, ChildProfile?) -> Unit,
     onDeleteDevice: (ManagedDevice) -> Unit,
     onVoiceCall: (ChildProfile, ManagedDevice) -> Unit,
+    onVideoCall: (ManagedDevice) -> Unit,
     onSendCommand: (ManagedDevice, DeviceCommandType, String) -> Unit
 ) {
     val context = LocalContext.current
@@ -2261,15 +2364,15 @@ private fun DevicesTab(
                             }
                         }
 
-                        // Row 2: Msg, Call, Find Tablet Ring
+                        // Row 2: Msg, Audio Call, Video Call, Find Tablet Ring
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Button(
                                 onClick = { deviceToMessage = device },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2)),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                                 modifier = Modifier.weight(1f).height(36.dp)
                             ) {
                                 Text("💬 Msg", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1)
@@ -2283,17 +2386,25 @@ private fun DevicesTab(
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE91E63)),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                                 modifier = Modifier.weight(1f).height(36.dp)
                             ) {
                                 Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(13.dp))
-                                Spacer(Modifier.width(3.dp))
+                                Spacer(Modifier.width(2.dp))
                                 Text("Call", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                            Button(
+                                onClick = { onVideoCall(device) },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7B1FA2)),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(36.dp)
+                            ) {
+                                Text("📹 Video", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1)
                             }
                             Button(
                                 onClick = { onSendCommand(device, DeviceCommandType.RING_DEVICE, "") },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00897B)),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                                 modifier = Modifier.weight(1f).height(36.dp)
                             ) {
                                 Text("🔔 Ring", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1)
@@ -2661,6 +2772,7 @@ private fun AppUsagePieChart(
 private fun ActivityAndReportsTab(
     children: List<ChildProfile>,
     devices: List<ManagedDevice>,
+    cachedInstalledApps: List<InstalledAppInfo>,
     logs: List<ActivityLog>,
     onLowerLimit: (ChildProfile, Int) -> Unit,
     onAwardAdviceStar: (ChildProfile) -> Unit
@@ -2672,8 +2784,8 @@ private fun ActivityAndReportsTab(
     var pendingPdfReport by remember { mutableStateOf<UsageReportData?>(null) }
     var expandedPieByChild by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     val fmt = remember { SimpleDateFormat("MMM d, HH:mm:ss", Locale.getDefault()) }
-    val allDeviceApps = remember(devices) {
-        devices.flatMap { it.installedApps }.associateBy { it.packageName }
+    val allDeviceApps = remember(devices, cachedInstalledApps) {
+        (cachedInstalledApps + devices.flatMap { it.installedApps }).associateBy { it.packageName }
     }
 
     val pdfExportLauncher = rememberLauncherForActivityResult(
@@ -2870,7 +2982,7 @@ private fun ActivityAndReportsTab(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = advFg
                                     )
-                                    if (report.advice.tone == AdviceTone.REDUCE && child.dailyLimitMinutes > 15) {
+                                    if (report.advice.tone == AdviceTone.REDUCE && child.effectiveDailyLimitMinutes() > 15) {
                                         OutlinedButton(
                                             onClick = { onLowerLimit(child, 15) },
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
@@ -3325,34 +3437,35 @@ private fun EditChildDialog(
     var profilePhotoBase64 by remember { mutableStateOf(initial.profilePhotoBase64.orEmpty()) }
     var profilePhotoChanged by remember { mutableStateOf(false) }
     var dailyLimit by remember { mutableIntStateOf(initial.dailyLimitMinutes) }
-    var customScheduleEnabled by remember { mutableStateOf(initial.perDayLimitMinutes.isNotEmpty()) }
-    var perDayLimits by remember { mutableStateOf(initial.perDayLimitMinutes) }
-    var selectedDayKey by remember { mutableStateOf("SAT") }
+    var customScheduleEnabled by remember { mutableStateOf(initial.effectivePerDayLimitMinutes().isNotEmpty()) }
+    var perDayLimits by remember { mutableStateOf(initial.effectivePerDayLimitMinutes()) }
+    var selectedDayKey by remember { mutableStateOf(ChildProfile.dayOfWeekKey()) }
     var bedtimeEnabled by remember { mutableStateOf(initial.bedtimeEnabled) }
     var bedtimeStart by remember { mutableIntStateOf(initial.bedtimeStartHour) }
     var bedtimeEnd by remember { mutableIntStateOf(initial.bedtimeEndHour) }
     var weekendBedtimeEnabled by remember { mutableStateOf(initial.weekendBedtimeEnabled) }
-    var weekendBedtimeStart by remember { mutableIntStateOf(initial.weekendBedtimeStartHour) }
-    var weekendBedtimeEnd by remember { mutableIntStateOf(initial.weekendBedtimeEndHour) }
-    var minutesPerStar by remember { mutableIntStateOf(initial.minutesPerStar) }
-    var allowedWindowsEnabled by remember { mutableStateOf(initial.allowedTimeWindowsEnabled) }
-    var allowedWindows by remember { mutableStateOf(initial.allowedTimeWindows) }
+    var weekendBedtimeStart by remember { mutableIntStateOf(initial.effectiveWeekendBedtimeStartHour().coerceIn(19, 23)) }
+    var weekendBedtimeEnd by remember { mutableIntStateOf(initial.effectiveWeekendBedtimeEndHour().coerceIn(5, 11)) }
+    var minutesPerStar by remember { mutableIntStateOf((if (initial.minutesPerStar > 0) initial.minutesPerStar else 10).coerceIn(5, 30)) }
+    var allowedWindowsEnabled by remember { mutableStateOf(initial.allowedTimeWindowsEnabled && initial.effectiveAllowedTimeWindows().isNotEmpty()) }
+    var allowedWindows by remember { mutableStateOf(initial.effectiveAllowedTimeWindows()) }
     var newWinStartHour by remember { mutableIntStateOf(7) }
     var newWinEndHour by remember { mutableIntStateOf(10) }
     var mockingStyle by remember { mutableStateOf(initial.mockingStyle) }
     var lockWallpaper by remember { mutableStateOf(initial.lockWallpaper) }
     var mockingMessage by remember { mutableStateOf(initial.mockingMessage) }
     var bedtimeMessage by remember { mutableStateOf(initial.effectiveBedtimeMessage()) }
+    var parentLockMessage by remember { mutableStateOf(initial.effectiveParentLockMessage()) }
     var soundEnabled by remember { mutableStateOf(initial.soundEnabled) }
-    var warningMinutes by remember { mutableIntStateOf(initial.warningMinutesBeforeLock) }
+    var warningMinutes by remember { mutableIntStateOf((if (initial.warningMinutesBeforeLock in 5..30) initial.warningMinutesBeforeLock else 15).coerceIn(5, 30)) }
     var cameraCoverLock by remember { mutableStateOf(initial.cameraCoverLockEnabled) }
     var autoBlockNewApps by remember { mutableStateOf(initial.autoBlockNewApps) }
     var breakEnabled by remember { mutableStateOf(initial.breakEnabled) }
-    var breakAfterMinutes by remember { mutableIntStateOf(initial.breakAfterMinutes) }
-    var breakDurationMinutes by remember { mutableIntStateOf(initial.breakDurationMinutes) }
+    var breakAfterMinutes by remember { mutableIntStateOf(initial.effectiveBreakAfterMinutes().coerceIn(15, 120)) }
+    var breakDurationMinutes by remember { mutableIntStateOf(initial.effectiveBreakDurationMinutes().coerceIn(5, 30)) }
     var breakMessage by remember { mutableStateOf(initial.breakMessage) }
     var mathRewardEnabled by remember { mutableStateOf(initial.mathRewardEnabled) }
-    var mathRewardMinutes by remember { mutableIntStateOf(initial.mathRewardMinutes) }
+    var mathRewardMinutes by remember { mutableIntStateOf((if (initial.mathRewardMinutes in 5..30) initial.mathRewardMinutes else 10).coerceIn(5, 30)) }
     var mathDifficulty by remember { mutableStateOf(initial.mathDifficulty) }
     var rewardMode by remember { mutableStateOf(initial.rewardMode) }
     var sheetTitle by remember { mutableStateOf(initial.reviewSheet?.title ?: "Class Review Sheet") }
@@ -3498,28 +3611,40 @@ private fun EditChildDialog(
                 }
 
                 // GroupBox 1: Daily Shared Limit
-                val limitLabel = if (dailyLimit >= 60) {
-                    val h = dailyLimit / 60
-                    val m = dailyLimit % 60
+                val todayDayKey = remember { ChildProfile.dayOfWeekKey() }
+                val todayActiveLimit = if (customScheduleEnabled) {
+                    (perDayLimits[todayDayKey] ?: dailyLimit).coerceIn(15, 360)
+                } else {
+                    dailyLimit
+                }
+                val limitLabel = if (todayActiveLimit >= 60) {
+                    val h = todayActiveLimit / 60
+                    val m = todayActiveLimit % 60
                     if (m > 0) "${h}h ${m}m" else "${h}h"
-                } else "${dailyLimit}m"
+                } else "${todayActiveLimit}m"
                 EditSectionGroupBox(
                     title = "⏱️ Daily Shared Limit",
-                    subtitle = if (customScheduleEnabled) "$limitLabel default • Custom Mon–Sun ON" else "$limitLabel / day",
+                    subtitle = if (customScheduleEnabled) {
+                        "Today (${todayDayKey.lowercase().replaceFirstChar { it.uppercase() }}): $limitLabel • Mon–Sun ON"
+                    } else {
+                        "$limitLabel / day"
+                    },
                     expanded = expandedSection == "limit",
                     onToggleExpand = { toggleSection("limit") }
                 ) {
-                    Text(
-                        "Default Limit: $limitLabel ($dailyLimit min)",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Slider(
-                        value = dailyLimit.toFloat().coerceIn(15f, 360f),
-                        onValueChange = { dailyLimit = ((it.toInt() / 5) * 5).coerceIn(15, 360) },
-                        valueRange = 15f..360f,
-                        modifier = Modifier.height(30.dp)
-                    )
+                    if (!customScheduleEnabled) {
+                        Text(
+                            "Default Limit: $limitLabel ($dailyLimit min)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Slider(
+                            value = dailyLimit.toFloat().coerceIn(15f, 360f),
+                            onValueChange = { dailyLimit = ((it.toInt() / 5) * 5).coerceIn(15, 360) },
+                            valueRange = 15f..360f,
+                            modifier = Modifier.height(30.dp)
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -3876,6 +4001,13 @@ private fun EditChildDialog(
                         maxLines = 2,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    OutlinedTextField(
+                        value = parentLockMessage,
+                        onValueChange = { parentLockMessage = it },
+                        label = { Text("🔒 Parent Lock Message", style = MaterialTheme.typography.labelSmall) },
+                        maxLines = 2,
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
                     Text("Style: ${mockingStyle.displayName}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
                     Row(
@@ -4029,6 +4161,13 @@ private fun EditChildDialog(
                                     modifier = Modifier.height(28.dp)
                                 )
                             }
+                        }
+                        if (breakAfterMinutes >= todayActiveLimit) {
+                            Text(
+                                "⚠️ Daily limit today is ${todayActiveLimit}m — set 'After' lower than ${todayActiveLimit}m so breaks trigger before Time's Up!",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFE65100)
+                            )
                         }
                         OutlinedTextField(
                             value = breakMessage,
@@ -4200,15 +4339,16 @@ private fun EditChildDialog(
                                 bedtimeStartHour = bedtimeStart,
                                 bedtimeEndHour = bedtimeEnd,
                                 weekendBedtimeEnabled = weekendBedtimeEnabled,
-                                weekendBedtimeStartHour = weekendBedtimeStart,
-                                weekendBedtimeEndHour = weekendBedtimeEnd,
+                                weekendBedtimeStartHour = weekendBedtimeStart.coerceIn(19, 23),
+                                weekendBedtimeEndHour = weekendBedtimeEnd.coerceIn(5, 11),
                                 minutesPerStar = minutesPerStar.coerceIn(5, 30),
-                                allowedTimeWindowsEnabled = allowedWindowsEnabled,
+                                allowedTimeWindowsEnabled = allowedWindowsEnabled && allowedWindows.isNotEmpty(),
                                 allowedTimeWindows = if (allowedWindowsEnabled) allowedWindows else emptyList(),
                                 mockingStyle = mockingStyle,
                                 lockWallpaper = lockWallpaper,
                                 mockingMessage = mockingMessage.ifBlank { "Haha! Time's up! Go play outside!" },
                                 bedtimeMessage = bedtimeMessage.ifBlank { "🌙 Bedtime! Put the tablet away & go brush your teeth! 🪥😴" },
+                                parentLockMessage = parentLockMessage.ifBlank { "🔒 Locked by Mom / Dad! Please come talk to your parents! ❤️" },
                                 soundEnabled = soundEnabled,
                                 warningMinutesBeforeLock = warningMinutes.coerceIn(5, 30),
                                 cameraCoverLockEnabled = cameraCoverLock,
@@ -4326,7 +4466,7 @@ private fun CompactAppRuleRow(
             )
         }
 
-        // Compact 1-row rule chips: Count | Block | Limit | Free
+        // Compact 1-row rule chips: Count | Study | Block | Limit
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(6.dp))
@@ -4344,6 +4484,27 @@ private fun CompactAppRuleRow(
                 fontSize = 10.sp,
                 fontWeight = if (isCounted) FontWeight.Bold else FontWeight.Medium,
                 color = if (isCounted) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (isAllowed) Color(0xFF2E7D32) else Color.Transparent)
+                .border(
+                    1.dp,
+                    if (isAllowed) Color(0xFF2E7D32) else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                    RoundedCornerShape(6.dp)
+                )
+                .clickable(onClick = onToggleAllowed)
+                .padding(horizontal = 5.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = if (isAllowed) "Study ✓" else "Study",
+                fontSize = 10.sp,
+                fontWeight = if (isAllowed) FontWeight.Bold else FontWeight.Medium,
+                color = if (isAllowed) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1
             )
         }
@@ -4386,27 +4547,6 @@ private fun CompactAppRuleRow(
                 fontSize = 10.sp,
                 fontWeight = if (limitMin != null) FontWeight.Bold else FontWeight.Medium,
                 color = if (limitMin != null) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
-            )
-        }
-
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .background(if (isAllowed) Color(0xFF2E7D32) else Color.Transparent)
-                .border(
-                    1.dp,
-                    if (isAllowed) Color(0xFF2E7D32) else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
-                    RoundedCornerShape(6.dp)
-                )
-                .clickable(onClick = onToggleAllowed)
-                .padding(horizontal = 5.dp, vertical = 4.dp)
-        ) {
-            Text(
-                text = if (isAllowed) "Free ✓" else "Free",
-                fontSize = 10.sp,
-                fontWeight = if (isAllowed) FontWeight.Bold else FontWeight.Medium,
-                color = if (isAllowed) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1
             )
         }
@@ -4552,7 +4692,7 @@ private fun BlockedAppsDialog(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    "${countedSet.size} counted • ${blockedSet.size} blocked • ${limitsMap.size} limited • ${allowedSet.size} Free",
+                    "${countedSet.size} count • ${allowedSet.size} study • ${blockedSet.size} block • ${limitsMap.size} limit",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -4633,18 +4773,18 @@ private fun BlockedAppsDialog(
                 ) {
                     item(key = "section_counted") {
                         EditSectionGroupBox(
-                            title = "📊 Counted Apps (${countedApps.size})",
+                            title = "📊 Count — Daily Limit (${countedApps.size})",
                             subtitle = if (countedSet.isNotEmpty()) {
-                                "Only these ${countedSet.size} app(s) (+ limited) count toward Shared Today"
+                                "Only these ${countedSet.size} app(s) (+ limited) count toward Daily Shared Limit"
                             } else {
-                                "None selected — counting all non-Free apps by default"
+                                "None selected — counting all non-Study apps by default"
                             },
                             expanded = isSearching || (countedApps.isNotEmpty() && countedExpanded),
                             onToggleExpand = { countedExpanded = !countedExpanded }
                         ) {
                             if (countedApps.isEmpty()) {
                                 Text(
-                                    "Tap 'Count' on specific child APKs below to count ONLY those apps toward Shared Today.",
+                                    "Tap 'Count' on specific child APKs below to count ONLY those apps toward Daily Shared Limit.",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -4654,10 +4794,23 @@ private fun BlockedAppsDialog(
                         }
                     }
 
+                    if (allowedApps.isNotEmpty()) {
+                        item(key = "section_allowed") {
+                            EditSectionGroupBox(
+                                title = "📚 Study Mode (${allowedApps.size})",
+                                subtitle = allowedApps.take(3).joinToString(", ") { it.appName },
+                                expanded = isSearching || allowedExpanded,
+                                onToggleExpand = { allowedExpanded = !allowedExpanded }
+                            ) {
+                                allowedApps.forEach { app -> renderAppRow(app) }
+                            }
+                        }
+                    }
+
                     if (blockedApps.isNotEmpty()) {
                         item(key = "section_blocked") {
                             EditSectionGroupBox(
-                                title = "🚫 Blocked Apps (${blockedApps.size})",
+                                title = "🚫 Block (${blockedApps.size})",
                                 subtitle = blockedApps.take(3).joinToString(", ") { it.appName },
                                 expanded = isSearching || blockedExpanded,
                                 onToggleExpand = { blockedExpanded = !blockedExpanded }
@@ -4670,7 +4823,7 @@ private fun BlockedAppsDialog(
                     if (limitedApps.isNotEmpty()) {
                         item(key = "section_limited") {
                             EditSectionGroupBox(
-                                title = "⏱️ Time-Limited (${limitedApps.size})",
+                                title = "⏱️ Limit (${limitedApps.size})",
                                 subtitle = limitedApps.take(3).joinToString(", ") { "${it.appName} (${limitsMap[it.packageName]}m)" },
                                 expanded = isSearching || limitedExpanded,
                                 onToggleExpand = { limitedExpanded = !limitedExpanded }
@@ -4680,23 +4833,10 @@ private fun BlockedAppsDialog(
                         }
                     }
 
-                    if (allowedApps.isNotEmpty()) {
-                        item(key = "section_allowed") {
-                            EditSectionGroupBox(
-                                title = "📚 Free / Study (${allowedApps.size})",
-                                subtitle = allowedApps.take(3).joinToString(", ") { it.appName },
-                                expanded = isSearching || allowedExpanded,
-                                onToggleExpand = { allowedExpanded = !allowedExpanded }
-                            ) {
-                                allowedApps.forEach { app -> renderAppRow(app) }
-                            }
-                        }
-                    }
-
                     item(key = "section_other_header") {
                         EditSectionGroupBox(
-                            title = "📱 Child APKs & Other Apps (${otherApps.size})",
-                            subtitle = "Tap Count / Block / Limit / Free on any APK",
+                            title = "📱 Saved Child APKs & Other Apps (${otherApps.size})",
+                            subtitle = "Tap Count / Study / Block / Limit on any APK",
                             expanded = isSearching || otherExpanded,
                             onToggleExpand = { otherExpanded = !otherExpanded }
                         ) {
@@ -4729,19 +4869,20 @@ private fun BlockedAppsDialog(
 private fun QuickLockMessageDialog(
     child: ChildProfile,
     onDismiss: () -> Unit,
-    onSend: (message: String, isBedtimeMessage: Boolean, lockNow: Boolean) -> Unit
+    onSend: (message: String, msgType: Int, lockNow: Boolean) -> Unit
 ) {
-    var editingBedtime by remember { mutableStateOf(false) }
+    // 0 = Daily Shared Limit, 1 = Bedtime Lock, 2 = Parent Lock
+    var msgType by remember { mutableIntStateOf(2) }
     var dailyMsg by remember { mutableStateOf(child.mockingMessage) }
     var bedtimeMsg by remember { mutableStateOf(child.effectiveBedtimeMessage()) }
+    var parentMsg by remember { mutableStateOf(child.effectiveParentLockMessage()) }
     var presetsExpanded by remember { mutableStateOf(false) }
     val dailyPresets = remember {
         listOf(
             "Haha! Time's up! Go play outside! 😜",
             "Daily screen time is over! Come play! 🏀",
-            "Dinner time! Come to the table! 🍽️",
-            "Finish your homework first! 📚",
-            "Come talk to Mom & Dad! ❤️"
+            "Time's up for today! Great job listening! 🌟",
+            "Screen time finished — let's do something fun off-screen! 🎨"
         )
     }
     val bedtimePresets = remember {
@@ -4752,8 +4893,25 @@ private fun QuickLockMessageDialog(
             "🦉 Sleepy owl says: time for bed! Good night! 🌙"
         )
     }
-    val activeMessage = if (editingBedtime) bedtimeMsg else dailyMsg
-    val activePresets = if (editingBedtime) bedtimePresets else dailyPresets
+    val parentPresets = remember {
+        listOf(
+            "🔒 Locked by Mom / Dad! Please come talk to your parents! ❤️",
+            "🍽️ Dinner time! Come to the table! 🍽️",
+            "📚 Finish your homework first! 📚",
+            "🛁 Time to take a bath & get ready! 🛁",
+            "🧹 Tidy up your room, then we can unlock! 🌟"
+        )
+    }
+    val activeMessage = when (msgType) {
+        1 -> bedtimeMsg
+        2 -> parentMsg
+        else -> dailyMsg
+    }
+    val activePresets = when (msgType) {
+        1 -> bedtimePresets
+        2 -> parentPresets
+        else -> dailyPresets
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -4761,7 +4919,7 @@ private fun QuickLockMessageDialog(
         modifier = Modifier.fillMaxWidth(0.94f),
         title = {
             Text(
-                "Lock Screen Text — ${child.name}",
+                "Lock Screen Messages — ${child.name}",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -4773,45 +4931,49 @@ private fun QuickLockMessageDialog(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = { editingBedtime = false },
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = if (!editingBedtime) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent
-                        ),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                        modifier = Modifier.weight(1f).height(34.dp)
-                    ) {
-                        Text(
-                            if (!editingBedtime) "✓ ⏱️ Daily Limit" else "⏱️ Daily Limit",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (!editingBedtime) FontWeight.Bold else FontWeight.Normal
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = { editingBedtime = true },
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = if (editingBedtime) Color(0xFF311B92).copy(alpha = 0.14f) else Color.Transparent
-                        ),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                        modifier = Modifier.weight(1f).height(34.dp)
-                    ) {
-                        Text(
-                            if (editingBedtime) "✓ 🌙 Bedtime Lock" else "🌙 Bedtime Lock",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (editingBedtime) FontWeight.Bold else FontWeight.Normal
-                        )
+                    val tabs = listOf(
+                        Triple(0, "⏱️ Daily", MaterialTheme.colorScheme.primary),
+                        Triple(1, "🌙 Bedtime", Color(0xFF311B92)),
+                        Triple(2, "🔒 Parent", Color(0xFFC62828))
+                    )
+                    tabs.forEach { (typeId, label, tint) ->
+                        val selected = msgType == typeId
+                        OutlinedButton(
+                            onClick = { msgType = typeId },
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (selected) tint.copy(alpha = 0.14f) else Color.Transparent
+                            ),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            modifier = Modifier.weight(1f).height(34.dp)
+                        ) {
+                            Text(
+                                if (selected) "✓ $label" else label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
                 OutlinedTextField(
                     value = activeMessage,
                     onValueChange = {
-                        if (editingBedtime) bedtimeMsg = it else dailyMsg = it
+                        when (msgType) {
+                            1 -> bedtimeMsg = it
+                            2 -> parentMsg = it
+                            else -> dailyMsg = it
+                        }
                     },
                     label = {
                         Text(
-                            if (editingBedtime) "🌙 Bedtime Lock Message" else "⏱️ Daily Shared Limit Message",
+                            when (msgType) {
+                                1 -> "🌙 Bedtime Lock Message"
+                                2 -> "🔒 Parent Lock Message"
+                                else -> "⏱️ Daily Shared Limit Message"
+                            },
                             style = MaterialTheme.typography.labelSmall
                         )
                     },
@@ -4828,7 +4990,11 @@ private fun QuickLockMessageDialog(
                     activePresets.forEach { preset ->
                         OutlinedButton(
                             onClick = {
-                                if (editingBedtime) bedtimeMsg = preset else dailyMsg = preset
+                                when (msgType) {
+                                    1 -> bedtimeMsg = preset
+                                    2 -> parentMsg = preset
+                                    else -> dailyMsg = preset
+                                }
                                 presetsExpanded = false
                             },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -4849,17 +5015,17 @@ private fun QuickLockMessageDialog(
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
                     onClick = {
-                        if (activeMessage.isNotBlank()) onSend(activeMessage.trim(), editingBedtime, false)
+                        if (activeMessage.isNotBlank()) onSend(activeMessage.trim(), msgType, false)
                     },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     modifier = Modifier.height(36.dp)
                 ) {
                     Text("Save Text", style = MaterialTheme.typography.labelMedium)
                 }
-                if (!editingBedtime) {
+                if (msgType == 2) {
                     Button(
                         onClick = {
-                            if (activeMessage.isNotBlank()) onSend(activeMessage.trim(), false, true)
+                            if (activeMessage.isNotBlank()) onSend(activeMessage.trim(), 2, true)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),

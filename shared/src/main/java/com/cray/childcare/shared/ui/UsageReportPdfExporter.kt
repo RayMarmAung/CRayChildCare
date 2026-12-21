@@ -94,7 +94,7 @@ object UsageReportPdfExporter {
         today: LocalDate = LocalDate.now()
     ): UsageReportData {
         val todayKey = today.toString()
-        val todayLiveMins = (child.effectiveUsedSecondsToday() / 60L).toInt()
+        val todayLiveMins = (child.effectiveUsedSecondsToday(today.toString()) / 60L).toInt()
         val limitMins = child.effectiveDailyLimitMinutes(today).coerceAtLeast(15)
 
         fun minutesForDate(date: LocalDate): Int {
@@ -200,7 +200,7 @@ object UsageReportPdfExporter {
         // Build APK usage slices for pie chart across the selected period (Daily / Weekly / Monthly / Yearly)
         val rawAppsSeconds = LinkedHashMap<String, Long>()
         fun addTodayLiveApps() {
-            child.effectiveTopAppsSecondsToday().forEach { (pkg, sec) ->
+            child.effectiveTopAppsSecondsToday(today.toString()).forEach { (pkg, sec) ->
                 if (sec > 0L) rawAppsSeconds[pkg] = maxOf(rawAppsSeconds[pkg] ?: 0L, sec)
             }
             child.effectivePerAppUsedSecondsToday().forEach { (pkg, sec) ->

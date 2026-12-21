@@ -120,6 +120,7 @@ class ScreenTimeMonitorService : LifecycleService() {
     private var continuousUseSeconds: Long = 0L
     private var continuousUseChildId: String? = null
     private var lastScreenOffMs: Long = 0L
+    private var lastBreakTickMs: Long = 0L
     private var lastUsageTickMs: Long = 0L
     private var lastFaceCameraCheckMs: Long = 0L
     private var breakEndsAtMs: Long = 0L
@@ -138,6 +139,7 @@ class ScreenTimeMonitorService : LifecycleService() {
         continuousUseSeconds = prefs.getLong("break_continuous_use_sec", 0L).coerceAtLeast(0L)
         continuousUseChildId = prefs.getString("break_continuous_child_id", null)
         lastScreenOffMs = prefs.getLong("break_last_screen_off_ms", 0L).coerceAtLeast(0L)
+        lastBreakTickMs = prefs.getLong("break_last_tick_ms", 0L).coerceAtLeast(0L)
         breakEndsAtMs = prefs.getLong("break_ends_at_ms", 0L).coerceAtLeast(0L)
     }
 
@@ -146,6 +148,7 @@ class ScreenTimeMonitorService : LifecycleService() {
             .putLong("break_continuous_use_sec", continuousUseSeconds)
             .putString("break_continuous_child_id", continuousUseChildId)
             .putLong("break_last_screen_off_ms", lastScreenOffMs)
+            .putLong("break_last_tick_ms", lastBreakTickMs)
             .putLong("break_ends_at_ms", breakEndsAtMs)
             .apply()
     }
@@ -186,7 +189,7 @@ class ScreenTimeMonitorService : LifecycleService() {
                     if (lastScreenOffMs > 0L) {
                         val active = repository.children.value.find { it.id == currentActiveChildId }
                             ?: repository.children.value.firstOrNull()
-                        val restNeededMs = (active?.breakDurationMinutes ?: 10) * 60_000L
+                        val restNeededMs = (active?.effectiveBreakDurationMinutes() ?: 10) * 60_000L
                         if (System.currentTimeMillis() - lastScreenOffMs >= restNeededMs) {
                             continuousUseSeconds = 0L
                         }
@@ -247,7 +250,7 @@ class ScreenTimeMonitorService : LifecycleService() {
             }
         }
         ChildLockAccessibilityService.onNonWhitelistedAppWhileLocked = { _ ->
-            if (!overlayManager.isShowing && System.currentTimeMillis() > parentOverrideUntilMs) {
+            if (!overlayManager.isShowing && !com.cray.childcare.shared.ui.VideoCallActivity.isCallActive && System.currentTimeMillis() > parentOverrideUntilMs) {
                 if (lastLockReason == LockReason.SHORT_BREAK && System.currentTimeMillis() >= breakEndsAtMs) {
                     ChildLockAccessibilityService.isDeviceLocked = false
                     clearActiveShortBreak()
@@ -741,9 +744,27 @@ class ScreenTimeMonitorService : LifecycleService() {
                         // Re-check clock every tick so bedtime (e.g., 21:00 -> 07:00) and
                         // midnight daily-limit resets automatically unlock without manual action!
                         checkAutoUnlockIfLockExpired()
+                    } else if (com.cray.childcare.shared.ui.VideoCallActivity.isCallActive) {
+                        lastUsageTickMs = 0L
                     } else if (screenOn) {
-                        lastUsageTickMs = now
-                        runSingleFaceCheck(tickSec, faceIntervalMs)
+                        // Re-enforce any persisted active Healthy Short Break even on Home screen or after restart
+                        val breakChild = repository.children.value.find { it.id == currentActiveChildId }
+                            ?: repository.children.value.find { it.id == continuousUseChildId }
+                            ?: repository.children.value.firstOrNull()
+                        if (breakEndsAtMs > now && breakChild?.breakEnabled == true && now > parentOverrideUntilMs) {
+                            lastUsageTickMs = 0L
+                            triggerLockdown(
+                                child = breakChild,
+                                reason = LockReason.SHORT_BREAK,
+                                extraNote = breakChild.breakMessage.ifBlank {
+                                    "Break time! Drink a glass of water & exercise 5 min before continuing! 💧🤸"
+                                },
+                                countdownUntilMs = breakEndsAtMs
+                            )
+                        } else {
+                            lastUsageTickMs = now
+                            runSingleFaceCheck(tickSec, faceIntervalMs)
+                        }
                     } else {
                         lastUsageTickMs = 0L
                     }
@@ -1005,9 +1026,8 @@ class ScreenTimeMonitorService : LifecycleService() {
             val freshChild = repository.children.value.find { it.id == matchedChild.id } ?: matchedChild
             val sharedPeersSec = repository.getSharedUsedSecondsForChildToday(matchedChild.id)
             val effectiveUsed = maxOf(freshChild.effectiveUsedSecondsToday(), sharedPeersSec)
-            val updatedChild = freshChild.copy(
-                usedSecondsToday = effectiveUsed,
-                lastUpdatedDate = todayKey
+            val updatedChild = freshChild.normalizedForDate(todayKey).copy(
+                usedSecondsToday = effectiveUsed
             )
             if (updatedChild.shouldLockNow() && now > parentOverrideUntilMs) {
                 triggerLockdown(updatedChild, updatedChild.currentLockReason())
@@ -1043,9 +1063,8 @@ class ScreenTimeMonitorService : LifecycleService() {
             val freshChild = repository.children.value.find { it.id == matchedChild.id } ?: matchedChild
             val sharedPeersSec = repository.getSharedUsedSecondsForChildToday(matchedChild.id)
             val effectiveUsed = maxOf(freshChild.effectiveUsedSecondsToday(), sharedPeersSec)
-            val updatedChild = freshChild.copy(
-                usedSecondsToday = effectiveUsed,
-                lastUpdatedDate = todayKey
+            val updatedChild = freshChild.normalizedForDate(todayKey).copy(
+                usedSecondsToday = effectiveUsed
             )
             if (updatedChild.shouldLockNow() && now > parentOverrideUntilMs) {
                 triggerLockdown(updatedChild, updatedChild.currentLockReason())
@@ -1070,8 +1089,12 @@ class ScreenTimeMonitorService : LifecycleService() {
             activePackages = countedPkgs
         )
 
-        // Log detection periodically (every 5 minutes) to keep activity feed clean
-        if (now - lastLoggedDetectionTime > 5 * 60_000L) {
+        // Log face detection periodically (every 5 minutes) only when Face Recognition is enabled
+        val faceRecogEnabled = repository.devices.value
+            .find { it.deviceId == repository.getOrCreateDeviceId() }
+            ?.faceRecognitionRequired
+            ?: repository.getLocalFaceRecognitionRequired()
+        if (faceRecogEnabled && now - lastLoggedDetectionTime > 5 * 60_000L) {
             lastLoggedDetectionTime = now
             repository.logActivity(
                 ActivityLog(
@@ -1138,9 +1161,8 @@ class ScreenTimeMonitorService : LifecycleService() {
         val freshChild = repository.children.value.find { it.id == matchedChild.id } ?: matchedChild
         val sharedPeersSec = repository.getSharedUsedSecondsForChildToday(matchedChild.id)
         val effectiveUsed = maxOf(freshChild.effectiveUsedSecondsToday(), sharedPeersSec)
-        val updatedChild = freshChild.copy(
-            usedSecondsToday = effectiveUsed,
-            lastUpdatedDate = todayKey
+        val updatedChild = freshChild.normalizedForDate(todayKey).copy(
+            usedSecondsToday = effectiveUsed
         )
         val remainingMin = (updatedChild.remainingSeconds() / 60L).toInt()
         val warnThresholds = listOf(updatedChild.warningMinutesBeforeLock, 5, 1).distinct()
@@ -1185,15 +1207,20 @@ class ScreenTimeMonitorService : LifecycleService() {
                 )
                 return
             }
+            val restNeededMs = freshChild.effectiveBreakDurationMinutes() * 60_000L
             if (continuousUseChildId != null && continuousUseChildId != freshChild.id) {
+                continuousUseSeconds = 0L
+            } else if (lastBreakTickMs > 0L && (now - lastBreakTickMs) >= restNeededMs) {
+                // Child rested at least one full break duration (including across reboots/idle)
                 continuousUseSeconds = 0L
             }
             continuousUseChildId = freshChild.id
+            lastBreakTickMs = now
             continuousUseSeconds += intervalSec.toLong()
-            val breakAfterSec = freshChild.breakAfterMinutes.coerceIn(5, 240) * 60L
+            val breakAfterSec = freshChild.effectiveBreakAfterMinutes() * 60L
             if (continuousUseSeconds >= breakAfterSec) {
                 continuousUseSeconds = 0L
-                val breakMins = freshChild.breakDurationMinutes.coerceIn(1, 60)
+                val breakMins = freshChild.effectiveBreakDurationMinutes()
                 breakEndsAtMs = now + breakMins * 60_000L
                 saveBreakState()
                 triggerLockdown(
@@ -1215,6 +1242,7 @@ class ScreenTimeMonitorService : LifecycleService() {
     }
 
     private suspend fun captureSingleFrontCameraFrame(): Bitmap? = withTimeoutOrNull(5000L) {
+        if (com.cray.childcare.shared.ui.VideoCallActivity.isCallActive) return@withTimeoutOrNull null
         withContext(Dispatchers.Main) {
             suspendCancellableCoroutine { cont ->
                 val providerFuture = ProcessCameraProvider.getInstance(this@ScreenTimeMonitorService)
@@ -1607,6 +1635,35 @@ class ScreenTimeMonitorService : LifecycleService() {
                         statusNote = "Unlocked remotely by Parent (15m override)"
                     )
                     sendDeviceHeartbeat()
+                }
+            }
+            DeviceCommandType.START_VIDEO_CALL -> {
+                val callId = message.trim()
+                val familyCode = repository.getSavedFamilyCode()
+                val cloudUrl = repository.getSavedCloudSyncUrl()
+                if (callId.isNotBlank() && familyCode.isNotBlank() && cloudUrl.isNotBlank()) {
+                    lifecycleScope.launch {
+                        withContext(Dispatchers.Main) {
+                            if (overlayManager.isShowing) {
+                                overlayManager.dismissForTemporaryAllowedApp()
+                            }
+                            try {
+                                val intent = com.cray.childcare.shared.ui.VideoCallActivity.createIntent(
+                                    context = applicationContext,
+                                    callId = callId,
+                                    familyCode = familyCode,
+                                    cloudUrl = cloudUrl,
+                                    isCaller = false,
+                                    peerName = "Mom / Dad"
+                                ).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                }
+                                startActivity(intent)
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Failed launching VideoCallActivity", e)
+                            }
+                        }
+                    }
                 }
             }
             DeviceCommandType.NONE -> {}
