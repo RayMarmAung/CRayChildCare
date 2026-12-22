@@ -425,12 +425,34 @@ data class ChildProfile(
     }
 
     fun formattedAllowedTime(date: LocalDate = LocalDate.now()): String {
-        val totalMins = effectiveDailyLimitMinutes(date) + effectiveBonusMinutesToday(date.toString())
-        val hrs = totalMins / 60
-        val remMins = totalMins % 60
-        return if (hrs > 0 && remMins > 0) "${hrs}h ${remMins}m"
-        else if (hrs > 0) "${hrs}h"
-        else "${totalMins}m"
+        return formatMinutesCompact(effectiveDailyLimitMinutes(date) + effectiveBonusMinutesToday(date.toString()))
+    }
+
+    fun formattedBaseDailyLimit(date: LocalDate = LocalDate.now()): String {
+        return formatMinutesCompact(effectiveDailyLimitMinutes(date))
+    }
+
+    fun formattedBonusTimeToday(today: String = LocalDate.now().toString()): String {
+        val bonus = effectiveBonusMinutesToday(today)
+        return if (bonus > 0) "+${formatMinutesCompact(bonus)}" else "0m"
+    }
+
+    fun formattedAllowedTimeBreakdown(date: LocalDate = LocalDate.now()): String {
+        val baseMins = effectiveDailyLimitMinutes(date)
+        val bonusMins = effectiveBonusMinutesToday(date.toString())
+        val baseText = formatMinutesCompact(baseMins)
+        return if (bonusMins > 0) "$baseText (+${formatMinutesCompact(bonusMins)} bonus)" else baseText
+    }
+
+    private fun formatMinutesCompact(totalMins: Int): String {
+        val clamped = totalMins.coerceAtLeast(0)
+        val hrs = clamped / 60
+        val remMins = clamped % 60
+        return when {
+            hrs > 0 && remMins > 0 -> "${hrs}h ${remMins}m"
+            hrs > 0 -> "${hrs}h"
+            else -> "${clamped}m"
+        }
     }
 }
 
@@ -481,7 +503,8 @@ data class ManagedDevice(
     val dailyUsedSecondsByChild: Map<String, Long> = emptyMap(),
     val dailySlotBitsByChild: Map<String, String> = emptyMap()
 ) {
-    fun isOnline(): Boolean = (System.currentTimeMillis() - lastSeenTimestamp) < 180_000L
+    // Allow up to 10 minutes so screen-locked tablets in Android/HyperOS Doze mode (9-min OS alarm floor) stay Online
+    fun isOnline(): Boolean = (System.currentTimeMillis() - lastSeenTimestamp) < 600_000L
 
     fun effectiveRemoteForceLock(child: ChildProfile?, nowMs: Long = System.currentTimeMillis()): Boolean {
         if (!remoteForceLock) return false

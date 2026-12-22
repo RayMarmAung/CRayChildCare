@@ -1003,6 +1003,8 @@ class LockdownOverlayManager(private val context: Context) {
             setOnClickListener {
                 // Temporarily hide overlay visually while dialing, but KEEP isDeviceLocked = true
                 // so pressing Back/Home immediately re-shows the Mocking Face lock screen!
+                ChildLockAccessibilityService.allowedAppLaunchGraceUntilMs =
+                    System.currentTimeMillis() + 5_000L
                 dismissForTemporaryAllowedApp()
                 try {
                     val dialIntent = Intent(Intent.ACTION_DIAL).apply {
@@ -1015,32 +1017,6 @@ class LockdownOverlayManager(private val context: Context) {
             }
         }
         root.addView(emergencyBtn)
-
-        if (allowedPackages.isNotEmpty()) {
-            val allowedBtn = Button(context).apply {
-                val firstPkg = allowedPackages.first()
-                val appLabel = runCatching {
-                    val ai = context.packageManager.getApplicationInfo(firstPkg, 0)
-                    context.packageManager.getApplicationLabel(ai).toString()
-                }.getOrDefault(firstPkg.substringAfterLast('.'))
-                text = "📚 Open Allowed: $appLabel"
-                setBackgroundColor(Color.parseColor("#1976D2"))
-                setTextColor(Color.WHITE)
-                layoutParams = LinearLayout.LayoutParams(dp(230), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(10)
-                }
-                setOnClickListener {
-                    val launch = context.packageManager.getLaunchIntentForPackage(firstPkg)
-                    if (launch != null) {
-                        dismissForTemporaryAllowedApp()
-                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        context.startActivity(launch)
-                        onLaunchAllowedApp(firstPkg)
-                    }
-                }
-            }
-            root.addView(allowedBtn)
-        }
 
         // Child "Ask Mom/Dad for More Time" quick request button (1-tap approve/deny on Admin)
         if (onRequestMoreTime != null && !isTestPreview) {

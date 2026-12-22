@@ -172,7 +172,14 @@ class VideoCallActivity : Activity() {
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (pollJob == null) {
+                        startSignalingPoll()
+                    }
+                }
+            }
             webChromeClient = object : WebChromeClient() {
                 override fun onPermissionRequest(request: PermissionRequest?) {
                     request ?: return
@@ -196,7 +203,6 @@ class VideoCallActivity : Activity() {
             "UTF-8",
             null
         )
-        startSignalingPoll()
     }
 
     private fun startSignalingPoll() {
@@ -354,6 +360,7 @@ class VideoCallActivity : Activity() {
 <script>
   const IS_CALLER = ${if (isCaller) "true" else "false"};
   let pc = null;
+  let startPromise = null;
   let localStream = null;
   let facingMode = 'user';
   let muted = false;
@@ -429,7 +436,7 @@ class VideoCallActivity : Activity() {
 
   window.onRemoteOffer = async function(sdp) {
     try {
-      if (!pc) await start();
+      await ensureStarted();
       await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: sdp }));
       await flushPendingIce();
       const answer = await pc.createAnswer();
@@ -503,19 +510,23 @@ class VideoCallActivity : Activity() {
     AndroidBridge.endCall();
   }
 
-  async function start() {
-    if (pc) return;
-    await initMedia();
-    createPeerConnection();
-    if (IS_CALLER) {
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      AndroidBridge.sendOffer(offer.sdp);
-      setStatus('Ringing...');
+  function ensureStarted() {
+    if (!startPromise) {
+      startPromise = (async () => {
+        await initMedia();
+        createPeerConnection();
+        if (IS_CALLER) {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          AndroidBridge.sendOffer(offer.sdp);
+          setStatus('Ringing...');
+        }
+      })();
     }
+    return startPromise;
   }
 
-  start().catch(e => setStatus('Camera/Mic error: ' + e.message));
+  ensureStarted().catch(e => setStatus('Camera/Mic error: ' + e.message));
 </script>
 </body>
 </html>

@@ -16,6 +16,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.zip.GZIPInputStream
 
 data class CloudHttpResult(
     val ok: Boolean,
@@ -70,21 +71,33 @@ class CloudRestSyncEngine {
     ) {
         stop()
         pollJob = scope.launch {
+            var consecutiveFailures = 0
             while (isActive) {
                 val base = normalizeBaseUrl(baseUrlProvider())
                 val code = familyCodeProvider().trim().uppercase()
                 if (base.isNotBlank() && code.isNotBlank()) {
                     val res = fetchFamilyTree(base, code, defaultFaceRecognitionProvider(), onStateFetched)
-                    isConnected = res.ok
-                    val standby = pollIntervalProvider() > 5_000L
-                    lastStatusMessage = if (res.ok) {
-                        if (standby) "Auto • Home Wi-Fi (Cloud Standby)"
-                        else "Auto • Cloud Sync (4G/5G & Wi-Fi)"
+                    if (res.ok) {
+                        consecutiveFailures = 0
+                        isConnected = true
+                        val standby = pollIntervalProvider() > 3_500L
+                        lastStatusMessage = if (standby) {
+                            "Auto • Home Wi-Fi + Cloud"
+                        } else {
+                            "Auto • Cloud Sync (4G/5G & Wi-Fi)"
+                        }
+                        onStatusChanged(true, lastStatusMessage)
                     } else {
-                        res.error ?: "Cloud sync error (HTTP ${res.code})"
+                        consecutiveFailures++
+                        // Tolerate up to 2 transient packet drops without flapping UI to disconnected
+                        if (consecutiveFailures >= 3 || !isConnected) {
+                            isConnected = false
+                            lastStatusMessage = res.error ?: "Cloud sync error (HTTP ${res.code})"
+                            onStatusChanged(false, lastStatusMessage)
+                        }
                     }
-                    onStatusChanged(isConnected, lastStatusMessage)
                 } else {
+                    consecutiveFailures = 0
                     isConnected = false
                 }
                 // Sleep in 1s slices so if a device leaves Wi-Fi, fast 1.5s Cloud Sync wakes up within 1s!
@@ -105,6 +118,24 @@ class CloudRestSyncEngine {
         pollJob?.cancel()
         pollJob = null
         isConnected = false
+    }
+
+    fun patchDeviceUsageMaps(
+        baseUrl: String,
+        familyCode: String,
+        deviceId: String,
+        dailyUsedSecondsByChild: Map<String, Long>,
+        dailySlotBitsByChild: Map<String, String>
+    ): CloudHttpResult {
+        val base = normalizeBaseUrl(baseUrl)
+        if (base.isBlank() || familyCode.isBlank() || deviceId.isBlank()) {
+            return CloudHttpResult(false, 0, error = "Missing params")
+        }
+        val payload = mapOf(
+            "dailyUsedSecondsByChild" to dailyUsedSecondsByChild,
+            "dailySlotBitsByChild" to dailySlotBitsByChild
+        )
+        return request("PATCH", "$base/families/$familyCode/devices/$deviceId.json", gson.toJson(payload))
     }
 
     fun putSettings(baseUrl: String, familyCode: String, settings: FamilySettings): CloudHttpResult {
@@ -423,15 +454,24 @@ class CloudRestSyncEngine {
     }
 
     private fun request(method: String, urlStr: String, body: String?): CloudHttpResult {
+        val first = requestOnce(method, urlStr, body)
+        if (first.ok || (first.code in 400..499)) return first
+        // Fast single retry on transient network/socket blips or 5xx
+        try { Thread.sleep(250L) } catch (_: InterruptedException) {}
+        return requestOnce(method, urlStr, body)
+    }
+
+    private fun requestOnce(method: String, urlStr: String, body: String?): CloudHttpResult {
         return try {
             // Android's HttpURLConnection rejects "PATCH" on some API levels; Firebase RTDB supports
             // POST with X-HTTP-Method-Override: PATCH cleanly on every Android version!
             val actualMethod = if (method == "PATCH") "POST" else method
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = actualMethod
-                connectTimeout = 6000
-                readTimeout = 6000
+                connectTimeout = 8000
+                readTimeout = 10000
                 setRequestProperty("Accept", "application/json")
+                setRequestProperty("Accept-Encoding", "gzip")
                 if (method == "PATCH") {
                     setRequestProperty("X-HTTP-Method-Override", "PATCH")
                 }
@@ -444,10 +484,11 @@ class CloudRestSyncEngine {
                 conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
             val code = conn.responseCode
-            val resultBody = if (code in 200..299) {
-                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            } else {
-                conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            val isGzip = conn.contentEncoding?.contains("gzip", ignoreCase = true) == true
+            val rawStream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val resultBody = rawStream?.let { stream ->
+                val decoded = if (isGzip) GZIPInputStream(stream) else stream
+                decoded.bufferedReader(Charsets.UTF_8).use { it.readText() }
             }
             conn.disconnect()
             if (code in 200..299) {

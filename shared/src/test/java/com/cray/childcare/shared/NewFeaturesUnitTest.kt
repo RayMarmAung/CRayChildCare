@@ -695,4 +695,25 @@ class NewFeaturesUnitTest {
         assertEquals(15, restored.minutesPerStar)
         assertTrue(restored.canClaimMathRewardToday())
     }
+
+    @Test
+    fun formattedAllowedTimeBreakdown_showsBaseAndBonusClearly() {
+        val today = java.time.LocalDate.of(2026, 12, 21)
+        val withBonus = ChildProfile(
+            name = "May",
+            dailyLimitMinutes = 240,
+            bonusMinutesToday = 195,
+            bonusMinutesDate = today.toString(),
+            lastUpdatedDate = today.toString()
+        )
+        assertEquals("4h", withBonus.formattedBaseDailyLimit(today))
+        assertEquals("+3h 15m", withBonus.formattedBonusTimeToday(today.toString()))
+        assertEquals("7h 15m", withBonus.formattedAllowedTime(today))
+        assertEquals("4h (+3h 15m bonus)", withBonus.formattedAllowedTimeBreakdown(today))
+
+        val cleared = withBonus.copy(bonusMinutesToday = 0, bonusMinutesDate = "")
+        assertEquals("0m", cleared.formattedBonusTimeToday(today.toString()))
+        assertEquals("4h", cleared.formattedAllowedTime(today))
+        assertEquals("4h", cleared.formattedAllowedTimeBreakdown(today))
+    }
 }

@@ -24,8 +24,11 @@ class BootCompletedReceiver : BroadcastReceiver() {
         ) {
             val repo = FamilyRepository(context)
             if (repo.getSavedFamilyCode().isNotBlank()) {
-                val svcIntent = Intent(context, ScreenTimeMonitorService::class.java)
-                ContextCompat.startForegroundService(context, svcIntent)
+                try {
+                    val svcIntent = Intent(context, ScreenTimeMonitorService::class.java)
+                    ContextCompat.startForegroundService(context, svcIntent)
+                } catch (_: Throwable) {
+                }
             }
         }
     }

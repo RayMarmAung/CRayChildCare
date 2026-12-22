@@ -202,9 +202,7 @@ class FamilyRepository(
         // Cloud Sync URL is fixed to FIXED_CLOUD_SYNC_URL.
     }
 
-    fun isWifiOnlyMode(): Boolean {
-        return prefs.getBoolean(KEY_WIFI_ONLY_MODE, false)
-    }
+    fun isWifiOnlyMode(): Boolean = false
 
     fun setWifiOnlyMode(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_WIFI_ONLY_MODE, enabled).apply()
@@ -413,7 +411,7 @@ class FamilyRepository(
         val fresh = _children.value.find { it.id == child.id } ?: child
         val today = LocalDate.now().toString()
         val now = System.currentTimeMillis()
-        // Clear this child's slot bitsets from all tracked devices on Admin so old slots don't immediately re-add
+        // Clear this child's slot bitsets from all tracked devices on Admin AND Cloud so old slots don't immediately re-add
         val cleanedDevices = _devices.value.map { dev ->
             if (dev.dailyUsedSecondsByChild.containsKey(fresh.id) || dev.dailySlotBitsByChild.containsKey(fresh.id)) {
                 dev.copy(
@@ -424,6 +422,21 @@ class FamilyRepository(
         }
         _devices.value = cleanedDevices
         saveLocalDevices()
+        val cloudUrl = activeCloudUrl()
+        val code = getSavedFamilyCode()
+        if (cloudUrl.isNotBlank() && code.isNotBlank()) {
+            withContext(Dispatchers.IO) {
+                cleanedDevices.forEach { dev ->
+                    cloudRestSync.patchDeviceUsageMaps(
+                        baseUrl = cloudUrl,
+                        familyCode = code,
+                        deviceId = dev.deviceId,
+                        dailyUsedSecondsByChild = dev.dailyUsedSecondsByChild,
+                        dailySlotBitsByChild = dev.dailySlotBitsByChild
+                    )
+                }
+            }
+        }
 
         val history = fresh.dailyHistoryMinutes.toMutableMap().apply { put(today, 0) }
         val resetChild = fresh.copy(
@@ -660,6 +673,8 @@ class FamilyRepository(
         val today = LocalDate.now().toString()
         val localById = _children.value.associateBy { it.id }
         val merged = remoteChildren.map { rc ->
+            // Apply Parent's "Reset Today" command immediately on child tablets over Cloud Sync too!
+            applyChildUsageResetIfNeeded(rc.id, rc.usageResetAtMs)
             val lc = localById[rc.id]
             val (photo, photoTs) = resolveLatestProfilePhoto(lc, rc)
             val baseMerged = if (lc != null) {
@@ -949,7 +964,7 @@ class FamilyRepository(
                 cloudRestSync.startPolling(
                     baseUrlProvider = { activeCloudUrl() },
                     familyCodeProvider = { getSavedFamilyCode() },
-                    pollIntervalProvider = { if (isUsingLocalWifiPrimary()) 20_000L else 1_500L },
+                    pollIntervalProvider = { if (isUsingLocalWifiPrimary()) 6_000L else 1_500L },
                     defaultFaceRecognitionProvider = { if (isAdminHost) true else getLocalFaceRecognitionRequired() },
                     onStatusChanged = { connected, msg ->
                         _cloudRestConnected.value = connected
@@ -1515,11 +1530,22 @@ class FamilyRepository(
         val today = LocalDate.now().toString()
         val current = _children.value.find { it.id == childId }
         val isDayRollover = current != null && current.lastUpdatedDate != today
+        val explicitlyCounted = current?.effectiveCountedPackages()?.toSet() ?: emptySet()
         val resolvedPkgs = activePackages
-            .filter { it.isNotBlank() && !SystemAppFilter.isSystemOrNonUserPackage(it) }
+            .filter {
+                it.isNotBlank() && (
+                    explicitlyCounted.contains(it) ||
+                        !SystemAppFilter.isSystemOrNonUserPackage(it)
+                    )
+            }
             .ifEmpty {
                 listOfNotNull(
-                    foregroundPackage.takeIf { it.isNotBlank() && !SystemAppFilter.isSystemOrNonUserPackage(it) }
+                    foregroundPackage.takeIf {
+                        it.isNotBlank() && (
+                            explicitlyCounted.contains(it) ||
+                                !SystemAppFilter.isSystemOrNonUserPackage(it)
+                            )
+                    }
                 )
             }
             .distinct()
@@ -1563,7 +1589,7 @@ class FamilyRepository(
                 isAdminHost ||
                     !lanOk ||
                     !isUsingLocalWifiPrimary() ||
-                    (nowMs - lastStandbyCloudUsagePushMs >= 20_000L)
+                    (nowMs - lastStandbyCloudUsagePushMs >= 6_000L)
                 )
             if (shouldPushCloudUsage) {
                 val updatedChild = _children.value.find { it.id == childId }
@@ -1683,7 +1709,7 @@ class FamilyRepository(
         val today = LocalDate.now().toString()
         val fresh = (_children.value.find { it.id == child.id } ?: child).normalizedForDate(today)
         val updated = fresh.copy(
-            bonusMinutesToday = fresh.effectiveBonusMinutesToday(today) + minutes,
+            bonusMinutesToday = (fresh.effectiveBonusMinutesToday(today) + minutes).coerceAtLeast(0),
             bonusMinutesDate = today,
             forceLocked = false,
             forceLockedAtMs = 0L,
@@ -1699,6 +1725,41 @@ class FamilyRepository(
                 deviceName = "Parent Admin",
                 eventType = ActivityEventType.BONUS_TIME_ADDED,
                 message = "Added +$minutes min bonus time for ${fresh.name}"
+            )
+        )
+    }
+
+    /** Directly sets today's accumulated bonus minutes (e.g. reduce by -15m/-30m/-60m or clear to 0m) without wiping usedSecondsToday. */
+    suspend fun setBonusMinutes(child: ChildProfile, newBonusMinutes: Int) {
+        val today = LocalDate.now().toString()
+        val fresh = (_children.value.find { it.id == child.id } ?: child).normalizedForDate(today)
+        val prevBonus = fresh.effectiveBonusMinutesToday(today)
+        val clamped = newBonusMinutes.coerceIn(0, 1440)
+        if (clamped == prevBonus) return
+        val updated = fresh.copy(
+            bonusMinutesToday = clamped,
+            bonusMinutesDate = if (clamped > 0) today else "",
+            forceLocked = if (clamped > prevBonus) false else fresh.forceLocked,
+            forceLockedAtMs = if (clamped > prevBonus) 0L else fresh.forceLockedAtMs,
+            lastUpdatedDate = today
+        )
+        saveChild(updated)
+        if (clamped > prevBonus) {
+            unlockLinkedDevicesForChild(fresh.id)
+        }
+        val msg = when {
+            clamped == 0 -> "Cleared ${fresh.name}'s today bonus time (${prevBonus}m -> 0m)"
+            clamped < prevBonus -> "Reduced ${fresh.name}'s today bonus time (${prevBonus}m -> ${clamped}m)"
+            else -> "Adjusted ${fresh.name}'s today bonus time (${prevBonus}m -> ${clamped}m)"
+        }
+        logActivity(
+            ActivityLog(
+                childId = fresh.id,
+                childName = fresh.name,
+                deviceId = getOrCreateDeviceId(),
+                deviceName = "Parent Admin",
+                eventType = ActivityEventType.BONUS_TIME_ADDED,
+                message = msg
             )
         )
     }
@@ -1726,14 +1787,21 @@ class FamilyRepository(
     }
 
     /** Atomic Lock All / Unlock All — updates all children + all devices cleanly in one shot without stale overwrites! */
-    suspend fun setAllDevicesLocked(locked: Boolean) {
+    suspend fun setAllDevicesLocked(locked: Boolean, lockMessage: String? = null) {
         val code = getSavedFamilyCode()
         if (code.isBlank()) return
         val lockTs = if (locked) System.currentTimeMillis() else 0L
+        val customMsg = if (locked) lockMessage?.trim()?.takeIf { it.isNotBlank() } else null
         val db = firestore
         if (db == null) {
             val unlockCmd = if (!locked) DeviceRemoteCommand(type = DeviceCommandType.UNLOCK_NOW) else null
-            _children.value = _children.value.map { it.copy(forceLocked = locked, forceLockedAtMs = lockTs) }
+            _children.value = _children.value.map {
+                it.copy(
+                    forceLocked = locked,
+                    forceLockedAtMs = lockTs,
+                    parentLockMessage = customMsg ?: it.parentLockMessage
+                )
+            }
                 .sortedBy { it.name.lowercase() }
             _devices.value = _devices.value.map {
                 it.copy(
@@ -1772,8 +1840,8 @@ class FamilyRepository(
             }
             return
         }
-        _children.value.forEach { setChildForceLock(it, locked) }
-        _devices.value.forEach { setDeviceRemoteForceLock(it, locked) }
+        _children.value.forEach { setChildForceLock(it, locked, customMsg) }
+        _devices.value.forEach { setDeviceRemoteForceLock(it, locked, customMsg) }
     }
 
     /**
@@ -1869,7 +1937,7 @@ class FamilyRepository(
                 isAdminHost ||
                     !lanOk ||
                     !isUsingLocalWifiPrimary() ||
-                    (nowMs - lastStandbyCloudHeartbeatPushMs >= 20_000L)
+                    (nowMs - lastStandbyCloudHeartbeatPushMs >= 6_000L)
                 )
             if (shouldPushCloudHeartbeat) {
                 if (!isAdminHost) lastStandbyCloudHeartbeatPushMs = nowMs
@@ -1973,17 +2041,21 @@ class FamilyRepository(
             .set(mapOf("latestCommand" to cmdMap), SetOptions.merge()).await()
     }
 
-    suspend fun setDeviceRemoteForceLock(device: ManagedDevice, locked: Boolean) {
+    suspend fun setDeviceRemoteForceLock(device: ManagedDevice, locked: Boolean, lockMessage: String? = null) {
         val lockTs = if (locked) System.currentTimeMillis() else 0L
+        val customMsg = if (locked) lockMessage?.trim()?.takeIf { it.isNotBlank() } else null
         // 1. Always merge against the LATEST device in _devices.value so we never overwrite live isLocked!
         val latest = _devices.value.find { it.deviceId == device.deviceId } ?: device
+        val linkedChild = _children.value.find {
+            it.id == latest.assignedChildId || it.id == latest.activeChildId
+        } ?: _children.value.firstOrNull()
+        if (locked && customMsg != null && linkedChild != null) {
+            saveChild(linkedChild.copy(parentLockMessage = customMsg))
+        }
         updateDeviceStatus(latest.copy(remoteForceLock = locked, remoteForceLockAtMs = lockTs))
         if (!locked) {
             // Also clear forceLocked on the device's assigned/active child and send UNLOCK_NOW
             // so Bedtime / Time's Up / Short Break locks unlock immediately over BOTH Cloud and Wi-Fi!
-            val linkedChild = _children.value.find {
-                it.id == latest.assignedChildId || it.id == latest.activeChildId
-            } ?: _children.value.firstOrNull()
             if (linkedChild != null && linkedChild.forceLocked) {
                 saveChild(linkedChild.copy(forceLocked = false, forceLockedAtMs = 0L))
             }
@@ -2130,7 +2202,14 @@ class FamilyRepository(
 
         var changed = false
         val updatedChildren = _children.value.map { child ->
-            val slotBitsets = todayDevices.mapNotNull { it.dailySlotBitsByChild[child.id] }
+            // Ignore any device whose heartbeat is older than the parent's Reset Today timestamp
+            // so pre-reset Cloud records or sleeping tablets never resurrect old minutes!
+            val eligibleDevices = if (child.usageResetAtMs > 0L) {
+                todayDevices.filter { it.lastSeenTimestamp > child.usageResetAtMs + 5_000L }
+            } else {
+                todayDevices
+            }
+            val slotBitsets = eligibleDevices.mapNotNull { it.dailySlotBitsByChild[child.id] }
                 .filter { it.isNotBlank() }
 
             val authoritativeSec = if (slotBitsets.isNotEmpty()) {
@@ -2139,7 +2218,7 @@ class FamilyRepository(
                 DailyTimeSlots.countSecondsFromEncoded(union)
             } else {
                 // Fallback for older child APKs without slot bitsets
-                todayDevices.maxOfOrNull { it.dailyUsedSecondsByChild[child.id] ?: 0L } ?: 0L
+                eligibleDevices.maxOfOrNull { it.dailyUsedSecondsByChild[child.id] ?: 0L } ?: 0L
             }
 
             val normalized = child.normalizedForDate(today)

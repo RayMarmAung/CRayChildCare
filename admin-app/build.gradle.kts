@@ -21,8 +21,8 @@ android {
         applicationId = "com.cray.childcare.admin"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "1.5.3"
+        versionCode = 11
+        versionName = "1.5.5"
     }
 
     signingConfigs {

@@ -2,6 +2,30 @@
 
 All notable features and fixes for **CRayChildCare** (`CRayAdmin` & `CRayChild`).
 
+## [v1.5.5] - 2026-12-23
+### Added
+- **OS-Level Uninstall Protection via Device Owner (`setUninstallBlocked`)**: Added `DeviceOwnerProtectionHelper` and Setup status/instructions so provisioning `CRayChild` as Device Owner physically disables uninstalling `System Guard` across Home screen, Settings, Package Installer, and Safe Mode (while auto-granting Camera & Mic permissions for Video Call, and cleanly clearing Device Owner when a parent taps **Unprotect** in `CRayAdmin`).
+- **Full-Screen Incoming Video Call Notification (`USE_FULL_SCREEN_INTENT`)**: Added high-priority `CATEGORY_CALL` full-screen incoming call notifications so live WebRTC video calls pop up immediately on Xiaomi HyperOS / Android 14–16 without needing to tap `System Guard`.
+- **Xiaomi HyperOS / MIUI Uninstall Guard Matcher & Unit Tests**: Added `UninstallGuardMatcher` + `UninstallGuardMatcherTest` covering HyperOS/MIUI packages, launcher dialogs, Accessibility/Device Admin protection, and English/Myanmar/Chinese locales.
+
+### Changed
+- **Streamlined `CRayAdmin` & `CRayChild` UI**:
+  - Removed the **Study Mode** / **Family Time** routine strip and removed the **LOCK ALL / UNLOCK ALL** bar from the **Children** tab (kept on the **Devices** tab).
+  - Removed the `Study` chip/section from **Children → Apps** (now clean **Count | Block | Limit** rules) and removed the "Open Allowed" button from the child lock screen.
+  - Removed static **Parent Lock Message** fields from **Edit Child** and **Lock Screen Messages**; **Parent Lock Message** is now prompted directly when clicking **Lock** or **LOCK ALL NOW**.
+  - Removed the manual **Sync Mode / Wi-Fi Only Mode** toggle from both apps — both now always run **Auto Sync (Home Wi-Fi first + automatic Cloud fallback)**.
+
+### Fixed
+- **Reset Today (`0m`) Over Cloud Sync**: Fixed `FamilyRepository` not calling `applyChildUsageResetIfNeeded()` on Cloud Sync merges, cleared device usage/slot maps on Cloud in `resetChildUsageToday()`, and ignored pre-reset device heartbeats in `recalculateSharedChildTotalsFromDevices()` so resetting to `0m` stays at `0m` even with sleeping/offline tablets.
+- **Screen-Locked Tablets Showing Offline**: Switched Doze heartbeat alarms to `PendingIntent.getForegroundService()` + `setExactAndAllowWhileIdle()`, extended the heartbeat wake lock to 12s (released immediately on completion), and increased `ManagedDevice.isOnline()` tolerance to 10 minutes to survive Android/HyperOS 9-minute Doze floors.
+- **Accessibility Service Stability, Autostart & Settings Access**:
+  - Set `android:exported="true"` on `ChildLockAccessibilityService`, wrapped `onAccessibilityEvent` against stale-node crashes, slashed launcher Binder IPC, added a 4-second post-connect grace period so enabling Accessibility never kicks itself out, and ignored Device Owner `"Managed by System Guard"` banners so normal Settings pages open freely.
+  - Fixed Android 15/16 `BOOT_COMPLETED` / background `SecurityException` in `ScreenTimeMonitorService.startForegroundCompat()` by falling back to `FOREGROUND_SERVICE_TYPE_SPECIAL_USE`, plus a backup autostart hook in `ChildLockAccessibilityService.onServiceConnected()`.
+  - Hardened `ChildDeviceAdminReceiver.onDisableRequested()` to immediately lock the screen (`dpm.lockNow()`) and alert `CRayAdmin` on unauthorized deactivation, and stopped lock-screen PIN unlocks from pausing uninstall protection.
+- **Live WebRTC Video Call Handshake & Launch**: Moved `VideoCallActivity` signaling polling into `WebViewClient.onPageFinished()`, deduplicated `getUserMedia` camera startup via a shared promise, added a 6s launch grace window when waking from a locked screen, and always displayed Camera permission in Setup.
+- **Cloud Sync & VPS Relay Reliability**: Added `gzip` compression, 8s/10s timeouts, automatic 1-time fast retry, 3-failure disconnect debounce, tightened standby Cloud fallback from 20s to 6s, and switched `vps-server/server.js` from blocking `fs.writeFileSync` to 1.5s debounced async `fs.promises` writes + gzip responses.
+- **Shared Limit Counted APKs**: Preserved explicitly selected `Count` APKs in `FamilyRepository.incrementChildScreenTime()` so preinstalled apps selected by parents are always credited in both Shared Today and per-app charts.
+
 ## [v1.5.3] - 2026-12-21
 ### Added
 - **Built-in 2-Way Live Video Call (`📹 Video`)**: Added live WebRTC audio+video calling right beside **🎙️ Call** in `CRayAdmin → Devices` using Android WebView WebRTC + existing VPS signaling (with Mute, Camera toggle, Front/Back Flip, speakerphone routing, and incoming call support even while locked).

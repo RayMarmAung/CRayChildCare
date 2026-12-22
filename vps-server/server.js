@@ -1,6 +1,7 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const zlib = require("zlib");
 
 const PORT = process.env.PORT || 8787;
 const DATA_DIR = path.join(__dirname, "data");
@@ -8,6 +9,25 @@ const MAX_BODY_BYTES = 25 * 1024 * 1024; // 25 MB (supports voice clips & PDF re
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const cache = new Map();
+const pendingSaveTimers = new Map();
+
+function sendJson(req, res, statusCode, payloadStr) {
+  const acceptEnc = String(req.headers["accept-encoding"] || "");
+  if (payloadStr.length > 1024 && acceptEnc.includes("gzip")) {
+    zlib.gzip(Buffer.from(payloadStr, "utf8"), (err, gz) => {
+      if (err) {
+        res.writeHead(statusCode);
+        return res.end(payloadStr);
+      }
+      res.setHeader("Content-Encoding", "gzip");
+      res.writeHead(statusCode);
+      res.end(gz);
+    });
+  } else {
+    res.writeHead(statusCode);
+    res.end(payloadStr);
+  }
+}
 
 function loadFamily(code) {
   if (cache.has(code)) return cache.get(code);
@@ -26,10 +46,22 @@ function loadFamily(code) {
 
 function saveFamily(code, data) {
   cache.set(code, data);
-  const file = path.join(DATA_DIR, `${code}.json`);
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data), "utf8");
-  fs.renameSync(tmp, file);
+  // Coalesce async disk writes per family (1.5s debounce) so heartbeats never block the event loop
+  if (pendingSaveTimers.has(code)) return;
+  const timer = setTimeout(async () => {
+    pendingSaveTimers.delete(code);
+    const latest = cache.get(code);
+    if (!latest) return;
+    const file = path.join(DATA_DIR, `${code}.json`);
+    const tmp = `${file}.tmp`;
+    try {
+      await fs.promises.writeFile(tmp, JSON.stringify(latest), "utf8");
+      await fs.promises.rename(tmp, file);
+    } catch (err) {
+      console.error(`Failed saving family ${code}:`, err.message);
+    }
+  }, 1500);
+  pendingSaveTimers.set(code, timer);
 }
 
 function navigateGet(obj, segs) {
@@ -110,8 +142,7 @@ const server = http.createServer((req, res) => {
 
   if (method === "GET") {
     const target = navigateGet(familyData, subPath);
-    res.writeHead(200);
-    return res.end(JSON.stringify(target ?? null));
+    return sendJson(req, res, 200, JSON.stringify(target ?? null));
   }
 
   if (method === "DELETE") {

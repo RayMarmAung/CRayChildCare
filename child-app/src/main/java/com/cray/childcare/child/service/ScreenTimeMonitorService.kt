@@ -82,7 +82,9 @@ class ScreenTimeMonitorService : LifecycleService() {
     companion object {
         private const val TAG = "ScreenTimeMonitor"
         private const val CHANNEL_ID = "cray_monitor_channel"
+        private const val CALL_CHANNEL_ID = "cray_incoming_video_call"
         private const val NOTIFICATION_ID = 4201
+        private const val VIDEO_CALL_NOTIFICATION_ID = 4205
         const val ACTION_TEST_LOCK = "com.cray.childcare.child.TEST_LOCK"
         const val ACTION_STOP_SERVICE = "com.cray.childcare.child.STOP_SERVICE"
         const val ACTION_RELOAD_CONFIG = "com.cray.childcare.child.RELOAD_CONFIG"
@@ -178,8 +180,8 @@ class ScreenTimeMonitorService : LifecycleService() {
                     lastScreenOffMs = System.currentTimeMillis()
                     lastUsageTickMs = 0L
                     saveBreakState()
-                    // Schedule a lightweight 60s Doze-safe heartbeat so tablet stays Online in CRayAdmin while screen-off!
-                    scheduleDozeHeartbeatAlarm(60_000L)
+                    // Schedule a Doze-safe heartbeat so tablet stays Online in CRayAdmin while screen-off!
+                    scheduleDozeHeartbeatAlarm(55_000L)
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                     isScreenInteractive = true
@@ -214,7 +216,11 @@ class ScreenTimeMonitorService : LifecycleService() {
         isScreenInteractive = pm.isInteractive
         loadBreakState()
         val guardPrefs = getSharedPreferences("cray_child_app_monitor", Context.MODE_PRIVATE)
-        ChildLockAccessibilityService.uninstallProtected = guardPrefs.getBoolean("uninstall_protected", true)
+        val savedUninstallProtected = guardPrefs.getBoolean("uninstall_protected", true)
+        ChildLockAccessibilityService.uninstallProtected = savedUninstallProtected
+        if (savedUninstallProtected) {
+            DeviceOwnerProtectionHelper.applyProtectionState(applicationContext, true)
+        }
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
@@ -286,17 +292,21 @@ class ScreenTimeMonitorService : LifecycleService() {
         }
         observeRemoteChanges()
         startMonitoringLoop()
+        if (!isScreenInteractive) {
+            scheduleDozeHeartbeatAlarm(55_000L)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
             ACTION_DOZE_HEARTBEAT -> {
-                // Brief 3-second partial wake lock to send 1 heartbeat while screen is off, then sleep again!
+                // Brief partial wake lock (released in finally as soon as heartbeat finishes)
+                // so Wi-Fi/Cloud REST sync can complete reliably while screen is locked/off!
                 val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
                 val wl = try {
                     pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CRayChildCare:DozeHeartbeat")?.apply {
-                        acquire(4000L)
+                        acquire(12_000L)
                     }
                 } catch (_: Exception) { null }
                 lifecycleScope.launch {
@@ -310,7 +320,7 @@ class ScreenTimeMonitorService : LifecycleService() {
                             if (wl?.isHeld == true) wl.release()
                         } catch (_: Exception) {}
                         if (!isDeviceScreenCurrentlyOn()) {
-                            scheduleDozeHeartbeatAlarm(60_000L)
+                            scheduleDozeHeartbeatAlarm(55_000L)
                         }
                     }
                 }
@@ -492,12 +502,11 @@ class ScreenTimeMonitorService : LifecycleService() {
                     try {
                         val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as? android.app.admin.DevicePolicyManager
                         val adminComp = android.content.ComponentName(applicationContext, ChildDeviceAdminReceiver::class.java)
-                        if (!me.uninstallProtected) {
-                            // Parent explicitly set Unprotected: remove Device Admin automatically so uninstall works cleanly!
-                            if (dpm?.isAdminActive(adminComp) == true) {
-                                dpm.removeActiveAdmin(adminComp)
-                            }
-                        } else if (prevProtected == false && dpm?.isAdminActive(adminComp) == false) {
+                        val handledByDeviceOwner = DeviceOwnerProtectionHelper.applyProtectionState(
+                            applicationContext,
+                            me.uninstallProtected
+                        )
+                        if (!handledByDeviceOwner && me.uninstallProtected && prevProtected == false && dpm?.isAdminActive(adminComp) == false) {
                             // Parent re-enabled Protection: prompt OS-level Device Admin activation on child device!
                             val adminIntent = Intent(android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
                                 putExtra(android.app.admin.DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComp)
@@ -1416,8 +1425,14 @@ class ScreenTimeMonitorService : LifecycleService() {
                         sendDeviceHeartbeat()
                     }
                 },
-                allowedPackages = child?.allowedPackages ?: emptyList(),
-                onLaunchAllowedApp = { _ ->
+                allowedPackages = child?.allowedPackages ?: repository.children.value.flatMap { it.allowedPackages }.distinct(),
+                onLaunchAllowedApp = { launchedPkg ->
+                    ChildLockAccessibilityService.allowedAppLaunchGraceUntilMs =
+                        System.currentTimeMillis() + 5_000L
+                    if (launchedPkg.isNotBlank() && launchedPkg != "emergency_dialer") {
+                        ChildLockAccessibilityService.allowedPackages =
+                            ChildLockAccessibilityService.allowedPackages + launchedPkg
+                    }
                     _status.value = _status.value.copy(isLocked = false, statusNote = "In emergency/allowed app")
                 },
                 onRequestMoreTime = if (canAskMoreTime && child != null) {
@@ -1433,10 +1448,9 @@ class ScreenTimeMonitorService : LifecycleService() {
                     }
                 } else null,
                 onParentUnlocked = {
-                    // Grant 10-minute parent grace period so parent can use the phone immediately
+                    // Grant 10-minute screen-time grace period without disabling uninstall protection
                     val until = System.currentTimeMillis() + 10 * 60_000L
                     parentOverrideUntilMs = until
-                    ChildLockAccessibilityService.parentAuthorizedUntilMs = until
                     clearActiveShortBreak()
                     _status.value = _status.value.copy(isLocked = false, statusNote = "Unlocked by parent PIN")
                     repository.sendInstantLockAck(false)
@@ -1644,6 +1658,8 @@ class ScreenTimeMonitorService : LifecycleService() {
                 if (callId.isNotBlank() && familyCode.isNotBlank() && cloudUrl.isNotBlank()) {
                     lifecycleScope.launch {
                         withContext(Dispatchers.Main) {
+                            ChildLockAccessibilityService.allowedAppLaunchGraceUntilMs =
+                                System.currentTimeMillis() + 6_000L
                             if (overlayManager.isShowing) {
                                 overlayManager.dismissForTemporaryAllowedApp()
                             }
@@ -1658,7 +1674,35 @@ class ScreenTimeMonitorService : LifecycleService() {
                                 ).apply {
                                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                                 }
-                                startActivity(intent)
+                                val fullScreenPi = PendingIntent.getActivity(
+                                    applicationContext,
+                                    callId.hashCode(),
+                                    intent,
+                                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                                )
+                                // Post a high-priority CATEGORY_CALL full-screen intent notification so Xiaomi HyperOS
+                                // pops up VideoCallActivity immediately without needing the user to tap System Guard!
+                                postIncomingVideoCallNotification(fullScreenPi)
+                                try {
+                                    startActivity(intent)
+                                } catch (_: Exception) {
+                                    try {
+                                        fullScreenPi.send()
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                                // Auto-dismiss the incoming call banner once VideoCallActivity is active (or after 12s)
+                                lifecycleScope.launch {
+                                    for (i in 0 until 24) {
+                                        delay(500L)
+                                        if (com.cray.childcare.shared.ui.VideoCallActivity.isCallActive) break
+                                    }
+                                    try {
+                                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                                        nm?.cancel(VIDEO_CALL_NOTIFICATION_ID)
+                                    } catch (_: Exception) {
+                                    }
+                                }
                             } catch (e: Exception) {
                                 Log.e(TAG, "Failed launching VideoCallActivity", e)
                             }
@@ -1986,25 +2030,42 @@ class ScreenTimeMonitorService : LifecycleService() {
 
     private fun startForegroundCompat(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            val hasCam = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
             val hasMic = ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
+            if (hasCam) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
             if (hasMic) {
                 fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                fgsType
-            )
+            try {
+                startForeground(NOTIFICATION_ID, notification, fgsType)
+            } catch (_: SecurityException) {
+                // Android 15/16 forbids camera/microphone FGS types from BOOT_COMPLETED/background;
+                // fall back cleanly to SPECIAL_USE so autostart always succeeds!
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            )
+            try {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                )
+            } catch (_: SecurityException) {
+                startForeground(NOTIFICATION_ID, notification)
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -2024,6 +2085,36 @@ class ScreenTimeMonitorService : LifecycleService() {
             lockscreenVisibility = Notification.VISIBILITY_SECRET
         }
         nm.createNotificationChannel(channel)
+
+        val callChannel = NotificationChannel(
+            CALL_CHANNEL_ID,
+            "Incoming Parent Video Call",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Pops up live video calls from Mom / Dad immediately"
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setBypassDnd(true)
+        }
+        nm.createNotificationChannel(callChannel)
+    }
+
+    private fun postIncomingVideoCallNotification(fullScreenPi: PendingIntent) {
+        try {
+            val notif = NotificationCompat.Builder(this, CALL_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.presence_video_online)
+                .setContentTitle("📹 Mom / Dad is Video Calling!")
+                .setContentText("Tap to open live video call")
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setAutoCancel(true)
+                .setContentIntent(fullScreenPi)
+                .setFullScreenIntent(fullScreenPi, true)
+                .build()
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(VIDEO_CALL_NOTIFICATION_ID, notif)
+        } catch (_: Exception) {
+        }
     }
 
     private fun buildNotification(text: String): Notification {
@@ -2055,17 +2146,30 @@ class ScreenTimeMonitorService : LifecycleService() {
         }
     }
 
+    private fun buildDozeHeartbeatPendingIntent(flags: Int): PendingIntent? {
+        val intent = Intent(this, ScreenTimeMonitorService::class.java).apply {
+            action = ACTION_DOZE_HEARTBEAT
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(this, DOZE_ALARM_REQ_CODE, intent, flags)
+        } else {
+            PendingIntent.getService(this, DOZE_ALARM_REQ_CODE, intent, flags)
+        }
+    }
+
     private fun scheduleDozeHeartbeatAlarm(delayMs: Long) {
         try {
             val am = getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager ?: return
-            val pi = PendingIntent.getService(
-                this,
-                DOZE_ALARM_REQ_CODE,
-                Intent(this, ScreenTimeMonitorService::class.java).apply { action = ACTION_DOZE_HEARTBEAT },
+            val pi = buildDozeHeartbeatPendingIntent(
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            ) ?: return
             val triggerAt = System.currentTimeMillis() + delayMs
-            am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+            val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
+            if (canExact) {
+                am.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+            } else {
+                am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
+            }
         } catch (_: Exception) {
         }
     }
@@ -2073,10 +2177,7 @@ class ScreenTimeMonitorService : LifecycleService() {
     private fun cancelDozeHeartbeatAlarm() {
         try {
             val am = getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager ?: return
-            val pi = PendingIntent.getService(
-                this,
-                DOZE_ALARM_REQ_CODE,
-                Intent(this, ScreenTimeMonitorService::class.java).apply { action = ACTION_DOZE_HEARTBEAT },
+            val pi = buildDozeHeartbeatPendingIntent(
                 PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
             )
             if (pi != null) am.cancel(pi)

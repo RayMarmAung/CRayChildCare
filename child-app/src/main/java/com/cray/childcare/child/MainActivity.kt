@@ -82,6 +82,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cray.childcare.child.service.ChildDeviceAdminReceiver
 import com.cray.childcare.child.service.ChildLockAccessibilityService
+import com.cray.childcare.child.service.DeviceOwnerProtectionHelper
 import com.cray.childcare.child.service.LauncherIconHelper
 import com.cray.childcare.child.service.ScreenTimeMonitorService
 import com.cray.childcare.shared.data.FamilyRepository
@@ -127,12 +128,12 @@ private fun ChildDaemonSetupRoot() {
     var familyCodeInput by remember { mutableStateOf(repository.getSavedFamilyCode()) }
     var deviceNameInput by remember { mutableStateOf(repository.getSavedDeviceName()) }
     var adminIpInput by remember { mutableStateOf(repository.getSavedAdminHostIp()) }
-    var wifiOnlyMode by remember { mutableStateOf(repository.isWifiOnlyMode()) }
     var faceRecogRequired by remember { mutableStateOf(repository.getLocalFaceRecognitionRequired()) }
     var isPaired by remember { mutableStateOf(repository.getSavedFamilyCode().isNotBlank()) }
     var parentAuthenticated by remember { mutableStateOf(repository.getSavedFamilyCode().isBlank()) }
     var gatePinInput by remember { mutableStateOf("") }
     var showStopPinDialog by remember { mutableStateOf(false) }
+    var showDeviceOwnerDialog by remember { mutableStateOf(false) }
     var permissionRefreshTick by remember { mutableIntStateOf(0) }
 
     DisposableEffect(lifecycleOwner) {
@@ -259,6 +260,7 @@ private fun ChildDaemonSetupRoot() {
         pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
     }
     val hasDeviceAdmin = remember(permissionRefreshTick) { isDeviceAdminActive(context) }
+    val hasDeviceOwner = remember(permissionRefreshTick) { DeviceOwnerProtectionHelper.isDeviceOwner(context) }
 
     Scaffold(
         topBar = {
@@ -353,35 +355,6 @@ private fun ChildDaemonSetupRoot() {
                         modifier = Modifier.fillMaxWidth()
                     )
                     if (!repository.isCloudAvailable) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Wi-Fi Only Mode", fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    text = if (wifiOnlyMode) {
-                                        "ON — Connects directly to CRayAdmin on Home Wi-Fi (no cloud needed)"
-                                    } else {
-                                        "OFF — Auto: Fast Home Wi-Fi when together, Cloud Sync on 4G/5G"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = wifiOnlyMode,
-                                onCheckedChange = {
-                                    wifiOnlyMode = it
-                                    repository.setWifiOnlyMode(it)
-                                    val savedCode = repository.getSavedFamilyCode()
-                                    if (isPaired && savedCode.isNotBlank()) {
-                                        repository.startListening(savedCode)
-                                    }
-                                }
-                            )
-                        }
                         OutlinedTextField(
                             value = adminIpInput,
                             onValueChange = { adminIpInput = it.trim() },
@@ -426,7 +399,7 @@ private fun ChildDaemonSetupRoot() {
                             repository.saveFamilyCode(code)
                             repository.saveDeviceName(deviceNameInput.ifBlank { "Child Device" })
                             repository.saveAdminHostIp(adminIpInput)
-                            repository.setWifiOnlyMode(wifiOnlyMode)
+                            repository.setWifiOnlyMode(false)
                             isPaired = true
                             scope.launch {
                                 repository.startListening(code)
@@ -475,10 +448,8 @@ private fun ChildDaemonSetupRoot() {
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
-                    if (faceRecogRequired) {
-                        PermissionRow("Front Camera (Face Recognition)", hasCamera) {
-                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                        }
+                    PermissionRow("Front Camera (Video Call / Face ID)", hasCamera) {
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                     }
                     PermissionRow("Microphone (Talk Back to Mom/Dad)", hasMic) {
                         micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -500,6 +471,8 @@ private fun ChildDaemonSetupRoot() {
                         context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
                     }
                     PermissionRow("Accessibility Guard (Block Prohibited Apps)", hasAccessibility) {
+                        ChildLockAccessibilityService.parentAuthorizedUntilMs =
+                            System.currentTimeMillis() + 5 * 60_000L
                         context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                     }
                     PermissionRow("Battery Unrestricted (Stay Online Screen-Off)", hasBatteryUnrestricted) {
@@ -524,6 +497,9 @@ private fun ChildDaemonSetupRoot() {
                             )
                         }
                         context.startActivity(adminIntent)
+                    }
+                    PermissionRow("OS Uninstall Lock (Device Owner)", hasDeviceOwner) {
+                        showDeviceOwnerDialog = true
                     }
                 }
             }
@@ -578,6 +554,26 @@ private fun ChildDaemonSetupRoot() {
                                 ).show()
                                 return@Button
                             }
+                            if (!hasDeviceAdmin) {
+                                Toast.makeText(
+                                    context,
+                                    "Please activate Uninstall Protection (Device Admin) so child cannot uninstall!",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                val adminComp = ComponentName(context, ChildDeviceAdminReceiver::class.java)
+                                val adminIntent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                                    putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComp)
+                                    putExtra(
+                                        DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                                        "Prevents children from uninstalling System Guard without parent permission."
+                                    )
+                                }
+                                context.startActivity(adminIntent)
+                                return@Button
+                            }
+                            // Re-arm uninstall protection (including OS-level setUninstallBlocked if Device Owner)
+                            ChildLockAccessibilityService.parentAuthorizedUntilMs = 0L
+                            DeviceOwnerProtectionHelper.applyProtectionState(context, true)
                             val svcIntent = Intent(context, ScreenTimeMonitorService::class.java)
                             ContextCompat.startForegroundService(context, svcIntent)
                             Toast.makeText(
@@ -609,6 +605,8 @@ private fun ChildDaemonSetupRoot() {
                                         ).show()
                                         return@OutlinedButton
                                     }
+                                    // Re-arm uninstall protection immediately once parent starts daemon!
+                                    ChildLockAccessibilityService.parentAuthorizedUntilMs = 0L
                                     ContextCompat.startForegroundService(
                                         context,
                                         Intent(context, ScreenTimeMonitorService::class.java)
@@ -652,6 +650,26 @@ private fun ChildDaemonSetupRoot() {
                 }
             }
         }
+    }
+
+    if (showDeviceOwnerDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeviceOwnerDialog = false },
+            title = { Text("OS Uninstall Lock (Device Owner)") },
+            text = {
+                Text(
+                    "To make Xiaomi HyperOS / Android completely disable the Uninstall button everywhere:\n\n" +
+                        "1. Temporarily remove Google & Xiaomi accounts in tablet Settings.\n" +
+                        "2. Enable USB Debugging and connect tablet to PC.\n" +
+                        "3. Run this one-time command on PC:\n\n" +
+                        DeviceOwnerProtectionHelper.ADB_SET_DEVICE_OWNER_CMD +
+                        "\n\n4. Sign back into your accounts. CRayChild will automatically lock uninstall at the OS level!"
+                )
+            },
+            confirmButton = {
+                Button(onClick = { showDeviceOwnerDialog = false }) { Text("OK") }
+            }
+        )
     }
 
     if (showStopPinDialog) {

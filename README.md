@@ -47,8 +47,9 @@
   - 9 character signature sounds plus **Rubber Chicken Chaos**, **Banana-Peel Slip & BONK!**, **Whoopee Cushion Toot**, **Kazoo Party Fanfare**, **Alien Bloop-Bleep**, **Playful Puppy Yip**, **Pinball Boing & DING!**, and **Giggly Duck Parade** — plus chipmunk/minion giggles, duck quacks, bubble pops, and sad trombone *"wah-wah-waaah!"*.
 - **10 Animated Selectable Lock-Screen Wallpapers**:
   - 🐣 **Pink Chicks** *(Default — pastel pink with hopping baby chicks)*, 🐤 **Como Garden**, 🐛 **Larva Duo**, 🐰 **Bunny Meadow**, 🐸 **Frog Pond**, 🌈 **Rainbow Hearts**, ☁️ **Sky Clouds**, ✨ **Mint Stars**, 🍬 **Candy Sunset**, and 🌙 **Night Galaxy**.
-- **3 Dedicated Lock Screen Messages** (editable in `Edit Child`, `Lock Text`, and the `Lock` dialog):
-  - **⏱️ Daily Shared Limit Message** (`TIME_UP`), **🌙 Bedtime Lock Message** (`BEDTIME`), and **🔒 Parent Lock Message** (`REMOTE_LOCK`), plus automatic `"🕒 Outside Allowed Hours!"` messaging during daytime windows.
+- **Dedicated Lock Screen Messages**:
+  - **⏱️ Daily Shared Limit Message** (`TIME_UP`) and **🌙 Bedtime Lock Message** (`BEDTIME`) editable in `Edit Child` and `Lock Text`.
+  - **🔒 Parent Lock Message** (`REMOTE_LOCK`) prompted directly whenever you tap **Lock** or **LOCK ALL NOW**, plus automatic `"🕒 Outside Allowed Hours!"` messaging during daytime windows.
 - **Live Lock-Screen Text from `CRayAdmin`**: Update messages (or quick presets) live on an already-locked screen.
 - **Media Pause & Built-in Touch Keypad**: Automatically pauses YouTube/media playback on lock (`AUDIOFOCUS_GAIN` + Home kick) and uses a built-in touch PIN keypad so Xiaomi/Honor overlays never flicker.
 
@@ -60,14 +61,11 @@
   - Displays a live break countdown timer and **auto-unlocks** when the break ends.
 - **Weekend vs. School-Night Bedtime & Automatic Wake-Up Unlock**:
   - Configurable school-night and weekend bedtime schedules (e.g., `21:00 → 07:00`) that lock automatically at bedtime and **automatically unlock** at wake-up time (`07:00`) — including clearing earlier parent locks placed the night before once tomorrow's bedtime finishes.
-- **One-Tap Routine Modes**:
-  - **📚 Study Mode (45m)**: Temporarily allows *only* `Free / Study` apps (blocks games/YouTube) during homework sessions.
-  - **🍽️ Family / Dinner Mode (30m)**: Friendly timed lock with live countdown that **auto-unlocks** when finished.
 - **Gentle Countdown Warnings**: Configurable 15-min, 5-min, and 1-min floating warning banners before lockdown.
 
 ### 4. Two-Way Live Video Call (WebRTC), Real-Time Voice Call & Instant Messages
 - **Built-in 2-Way Live Video Call (`📹 Video`)**:
-  - Tap **`📹 Video`** right beside **`🎙️ Call`** in `CRayAdmin → Devices` to start a real-time 2-way audio + video call over Android's built-in WebRTC engine using your existing VPS sync relay — with Mute, Camera On/Off, Front/Back Camera Flip, speakerphone routing, and incoming call support even while the child's tablet is locked.
+  - Tap **`📹 Video`** right beside **`🎙️ Call`** in `CRayAdmin → Devices` to start a real-time 2-way audio + video call over Android's built-in WebRTC engine using your existing VPS sync relay — with Mute, Camera On/Off, Front/Back Camera Flip, speakerphone routing, high-priority full-screen incoming call notifications (`USE_FULL_SCREEN_INTENT`), and incoming call support even while the child's tablet is locked.
 - **Single-Device & Child-Wide Voice Calls / Messages**:
   - **Devices tab**: **`🎙️ Call`** and **`💬 Msg`** target **one specific tablet** only.
   - **Children tab**: **`🎙️ Call All`** and **`💬 Msg All`** reach **all devices** belonging to that child.
@@ -88,9 +86,8 @@
     - **Learn & Reward**: As long as every question is attempted, if any answers are missed the tablet displays the **correct answers for 8 seconds** so the child learns, then automatically grants the bonus time and unlocks.
 
 ### 6. App Rules, Smart Counting & Instant Remote Device Controls
-- **4-Category Per-Child App Rules** (with permanently cached child APKs that persist across `CRayAdmin` restarts even when tablets are offline):
-  - **📊 Count (`Count ✓`)** — optionally pick *exact* APKs from your child's devices so **only** those selected apps (plus time-limited apps) count toward **Daily Shared Limit**.
-  - **📚 Study (`Study ✓`)** — apps like **Microsoft Teams**, **WPS Office**, **Zoom**, or **Google Classroom** stay allowed during **Study Mode** and pause screen-time & break counters so homework/online classes never consume play time.
+- **3-Category Per-Child App Rules** (with permanently cached child APKs that persist across `CRayAdmin` restarts even when tablets are offline):
+  - **📊 Count (`Count ✓`)** — optionally pick *exact* APKs from your child's devices so **only** those selected apps (plus time-limited apps) count toward **Daily Shared Limit** (preserving explicitly selected APKs across both shared timers and per-app reports).
   - **🚫 Block** — instantly blocks restricted apps.
   - **⏱️ Limit** — per-app daily time limits (`15m–60m` per day for apps like YouTube or games).
 - **Smart User-App-Only Counting & Advanced Activity Reports**:
@@ -98,18 +95,35 @@
   - **Daily / Weekly / Monthly / Yearly Reports** (365-day retention) with **APK Usage Donut Pie Chart**, **Smart Reduce / Keep / Increase Advice** with 1-tap apply actions, and **A4 PDF Report Export**.
   - **Simultaneous Multi-Tablet Deduplication + Tablet-to-Tablet Wi-Fi Sync**: Disk-persisted 5-second slot bitsets (`DailyTimeSlots`) sync directly between a child's tablets over Wi-Fi (`UDP 48293`), count simultaneous 2-tablet use as **1x wall-clock time**, and enforce Time's Up even when all Admin phones are locked.
 - **Instant (~25ms) Closed-Loop Remote Controls & Alerts**:
-  - **Lock / Unlock** & **LOCK ALL NOW / UNLOCK ALL** with direct UDP push (`CRAY_ACT`) + instant UDP confirmation ACK (`CRAY_ACK`) so buttons only flip once the child tablet actually confirms.
-  - **🙋 Child "Ask for More Time" Requests** (1-tap Approve/Deny banner in `CRayAdmin`), **🔔 "Find My Tablet" Loud Ring** (even when muted), **🆕 New App Installed Alerts** (with 1-tap Block/Allow & optional Auto-Block), **Child Profile Photos** synced across all Admin devices, **⏹️ Stop Current App**, **🔉 Vol- / 🔊 Vol+ / 🔇 Mute**, **🔄 Reset Today (0m)**, **🔋 Low Battery Alert (≤15%)**, **Optional Biometric / Face / PIN / Password App Lock** on `CRayAdmin`, and compact foldable GroupBox UI across all tabs.
+  - **Lock / Unlock** (per child or per device) and **LOCK ALL NOW / UNLOCK ALL** (on the Devices tab) with custom Parent Lock Message prompts, direct UDP push (`CRAY_ACT`), and instant UDP confirmation ACK (`CRAY_ACK`) so buttons only flip once the child tablet actually confirms.
+  - **🙋 Child "Ask for More Time" Requests** (1-tap Approve/Deny banner in `CRayAdmin`), **🔔 "Find My Tablet" Loud Ring** (even when muted), **🆕 New App Installed Alerts** (with 1-tap Block/Allow & optional Auto-Block), **Child Profile Photos** synced across all Admin devices, **⏹️ Stop Current App**, **🔉 Vol- / 🔊 Vol+ / 🔇 Mute**, **🔄 Reset Today (0m)** (instantly clears local & Cloud device slots), **🔋 Low Battery Alert (≤15%)**, **Optional Biometric / Face / PIN / Password App Lock** on `CRayAdmin`, and compact foldable GroupBox UI across all tabs.
 
-### 7. Full Unicode & Myanmar Unicode Support
+### 7. OS-Level Uninstall Protection (Device Owner & HyperOS / MIUI Hardening)
+- **True OS-Level Uninstall Lock (`DevicePolicyManager.setUninstallBlocked`)**:
+  - Provisioning `CRayChild` as **Device Owner** via a one-time PC `adb` command physically disables uninstalling `System Guard` everywhere (Home screen, Settings, Package Installer, and Safe Mode) and auto-grants Camera & Mic permissions for live video calls:
+    ```bash
+    adb shell dpm set-device-owner com.cray.childcare.child/.service.ChildDeviceAdminReceiver
+    ```
+  - Future APK updates (`adb install -r CRayChild-v1.5.x-release.apk` or direct APK install) preserve Device Owner automatically.
+  - Tapping **Uninstall: Protected → Unprotect** in `CRayAdmin` cleanly lifts `setUninstallBlocked` and clears Device Owner/Admin so parents can uninstall without needing a PC.
+- **Xiaomi HyperOS / MIUI Tablet Hardening**:
+  - Crash-safe Accessibility Guard (`CRayChild Screen Lock Guard`) protects App Info (`Force stop` / `Clear data` / `Uninstall`) and Accessibility settings while ignoring Device Owner `"Managed by System Guard"` banners so normal Settings pages stay accessible.
+  - Android 15/16 `SPECIAL_USE` foreground service autostart fallback + Doze-safe `PendingIntent.getForegroundService` heartbeats keep screen-locked tablets **Online** in `CRayAdmin`.
+  - Optional HyperOS ADB helpers for instant background video-call popups & unrestricted battery:
+    ```bash
+    adb shell cmd appops set com.cray.childcare.child 10021 allow
+    adb shell dumpsys deviceidle whitelist +com.cray.childcare.child
+    ```
+
+### 8. Full Unicode & Myanmar Unicode Support
 - Bundles open-source **Noto Sans Myanmar (Regular & Bold)** across both `CRayAdmin` (Jetpack Compose typography) and `CRayChild` (overlay `TextView`s with generous line spacing) so **Myanmar Unicode** and other scripts render cleanly even on Honor/Xiaomi devices with custom or Zawgyi system themes.
 - Full UTF-8 byte-length handling across Wi-Fi LAN Sync, Cloud Sync, and Review Sheet answer matching.
 
-### 8. Flexible Sync: Smart Auto Wi-Fi + Built-in VPS Cloud Sync
-- **Smart Auto Sync (Home Wi-Fi First + Cloud Auto-Fallback — Zero Setup)**:
+### 9. Automatic Smart Sync: Home Wi-Fi First + Hardened VPS Cloud Sync
+- **Zero-Toggle Smart Auto Sync (Same Wi-Fi First + Automatic Cloud Fallback)**:
   - Pre-configured with a dedicated self-hosted VPS Cloud Sync Relay (`vps-server/server.js`), so both `CRayAdmin` and `CRayChild` sync automatically over **Home Wi-Fi and 4G/5G Mobile Data** right out of the box — just enter the same Family Code.
-  - **Automatic Wi-Fi Detection**: When all paired devices are on the same Home Wi-Fi, fast Local Wi-Fi (~25ms) handles live sync while Cloud Sync drops to a lightweight 20s standby check (cutting VPS traffic by ~90% while still allowing a remote parent on 4G/5G to control home tablets). The instant any device leaves Wi-Fi, fast 1.5s Cloud Sync wakes up within 1 second.
-  - Includes a single **Wi-Fi Only Mode** toggle in both apps whenever you want 100% local Home Wi-Fi only (zero internet/cloud traffic).
+  - **Automatic Wi-Fi Detection & Fast Standby**: When paired devices are on the same Home Wi-Fi, fast Local Wi-Fi (~25ms) handles live sync while Cloud Sync stays warm on a 6s standby cycle (and wakes up to 1.5s polling within 1 second whenever any device moves to 4G/5G or another Wi-Fi).
+  - **Gzip Compression, Fast Retry & Non-Blocking VPS Relay**: Cloud responses are gzip-compressed (~75–85% smaller), clients retry transient socket blips and require 3 consecutive failures before flipping disconnected, and `vps-server/server.js` uses 1.5s debounced async disk writes so heartbeats never block reads.
   - Self-hostable on any Ubuntu/Debian VPS (`vps-server/`) or Cloudflare Worker KV (`cloudflare-worker/`).
 - **Zero-Config Multi-Admin Home Wi-Fi Mode** *(Works completely offline / no external servers)*:
   - **Both Mom's and Dad's phones (or 3+ Admin devices)** can control all children's tablets simultaneously using the same Family Code.
